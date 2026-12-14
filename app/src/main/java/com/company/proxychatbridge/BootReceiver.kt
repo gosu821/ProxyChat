@@ -18,7 +18,10 @@ class BootReceiver : BroadcastReceiver() {
         val url = prefs.getString(ProxyBridgeService.KEY_WEBHOOK_URL, "") ?: ""
         val port = prefs.getInt(ProxyBridgeService.KEY_PROXY_PORT, 8080)
         val autoPoll = prefs.getBoolean(ProxyBridgeService.KEY_AUTO_POLL, true)
-        val ipPrefix = prefs.getString(ProxyBridgeService.KEY_IP_PREFIX, "") ?: ""
+        val ipPrefix = prefs.getString(ProxyBridgeService.KEY_IP_PREFIX, ProxyBridgeService.DEFAULT_IP_PREFIX)
+            ?: ProxyBridgeService.DEFAULT_IP_PREFIX
+        val onlyMatchPrefix = prefs.getBoolean(ProxyBridgeService.KEY_ONLY_MATCH_PREFIX, true)
+        val autoStartOnMatch = prefs.getBoolean(ProxyBridgeService.KEY_AUTO_START_ON_MATCH, true)
 
         val svcIntent = Intent(context, ProxyBridgeService::class.java).apply {
             this.action = ProxyBridgeService.ACTION_START_BRIDGE
@@ -26,6 +29,8 @@ class BootReceiver : BroadcastReceiver() {
             putExtra(ProxyBridgeService.EXTRA_PORT, port)
             putExtra(ProxyBridgeService.EXTRA_AUTO_POLL, autoPoll)
             putExtra(ProxyBridgeService.EXTRA_IP_PREFIX, ipPrefix)
+            putExtra(ProxyBridgeService.EXTRA_ONLY_MATCH_PREFIX, onlyMatchPrefix)
+            putExtra(ProxyBridgeService.EXTRA_AUTO_START_ON_MATCH, autoStartOnMatch)
         }
         try {
             ContextCompat.startForegroundService(context, svcIntent)

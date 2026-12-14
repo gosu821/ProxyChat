@@ -7,6 +7,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -43,11 +48,16 @@ class ProxyBridgeService : Service() {
         const val KEY_AUTO_POLL = "auto_poll"
         const val KEY_AUTO_START = "auto_start"
         const val KEY_IP_PREFIX = "ip_prefix"
+        const val KEY_ONLY_MATCH_PREFIX = "only_match_prefix"
+        const val KEY_AUTO_START_ON_MATCH = "auto_start_on_match"
 
         const val KEY_STATUS_RUNNING = "status_running"
         const val KEY_STATUS_IP = "status_ip"
         const val KEY_STATUS_SYNC = "status_sync"
         const val KEY_STATUS_ERROR = "status_error"
+        const val KEY_STATUS_WAITING = "status_waiting"
+
+        const val DEFAULT_IP_PREFIX = "10.23x"
 
         const val ACTION_START_BRIDGE = "com.company.proxychatbridge.START_BRIDGE"
         const val ACTION_STOP_BRIDGE = "com.company.proxychatbridge.STOP_BRIDGE"
@@ -57,9 +67,46 @@ class ProxyBridgeService : Service() {
         const val EXTRA_PORT = "extra_port"
         const val EXTRA_AUTO_POLL = "extra_auto_poll"
         const val EXTRA_IP_PREFIX = "extra_ip_prefix"
+        const val EXTRA_ONLY_MATCH_PREFIX = "extra_only_match_prefix"
+        const val EXTRA_AUTO_START_ON_MATCH = "extra_auto_start_on_match"
 
         private const val CHANNEL_ID = "proxy_bridge_channel"
         private const val NOTIF_ID = 1001
+
+        fun matchesIpPattern(ip: String, rawPattern: String): Boolean {
+            if (ip.isBlank()) return false
+            val tokens = rawPattern.split(Regex("[,;\\s]+"))
+                .map { it.trim().lowercase(Locale.US) }
+                .filter { it.isNotEmpty() }
+            if (tokens.isEmpty()) return true
+
+            val ipLower = ip.trim().lowercase(Locale.US)
+            for (token in tokens) {
+                if (token.contains('x') || token.contains('*')) {
+                    val sb = StringBuilder("^")
+                    for (ch in token) {
+                        when {
+                            ch == '.' -> sb.append("\\.")
+                            ch == 'x' -> sb.append("[0-9]")
+                            ch == '*' -> sb.append(".*")
+                            ch.isDigit() -> sb.append(ch)
+                            else -> sb.append(Regex.escape(ch.toString()))
+                        }
+                    }
+                    if (token.endsWith("x")) {
+                        sb.append("\\.")
+                    }
+                    if (Regex(sb.toString()).containsMatchIn(ipLower)) {
+                        return true
+                    }
+                } else {
+                    if (ipLower.startsWith(token)) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
     }
 
     private val clientPool = Executors.newCachedThreadPool()
@@ -68,18 +115,26 @@ class ProxyBridgeService : Service() {
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val proxyRunning = AtomicBoolean(false)
+    private val inOfficeNetwork = AtomicBoolean(false)
+
     @Volatile private var webhookUrl: String = ""
     @Volatile private var proxyPort: Int = 8080
     @Volatile private var autoPoll: Boolean = true
-    @Volatile private var ipPrefix: String = ""
+    @Volatile private var ipPrefix: String = DEFAULT_IP_PREFIX
+    @Volatile private var onlyMatchPrefix: Boolean = true
+    @Volatile private var autoStartOnMatch: Boolean = true
+    @Volatile private var cachedWifiIps: List<String> = emptyList()
+    @Volatile private var lastPushedIp: String = ""
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         acquireWakeLock()
         loadSavedConfig()
+        registerNetworkWatcher()
     }
 
     private fun loadSavedConfig() {
@@ -87,25 +142,35 @@ class ProxyBridgeService : Service() {
         webhookUrl = prefs.getString(KEY_WEBHOOK_URL, "")?.trim() ?: ""
         proxyPort = prefs.getInt(KEY_PROXY_PORT, 8080)
         autoPoll = prefs.getBoolean(KEY_AUTO_POLL, true)
-        ipPrefix = prefs.getString(KEY_IP_PREFIX, "")?.trim() ?: ""
+        ipPrefix = prefs.getString(KEY_IP_PREFIX, DEFAULT_IP_PREFIX)?.trim() ?: DEFAULT_IP_PREFIX
+        onlyMatchPrefix = prefs.getBoolean(KEY_ONLY_MATCH_PREFIX, true)
+        autoStartOnMatch = prefs.getBoolean(KEY_AUTO_START_ON_MATCH, true)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START_BRIDGE
 
         if (action == ACTION_STOP_BRIDGE) {
-            stopProxyServer()
+            stopProxyServer(updateUi = false)
             stopPollLoop()
+            inOfficeNetwork.set(false)
+            lastPushedIp = ""
             val urlCopy = webhookUrl
             syncExecutor.execute {
                 try {
                     if (urlCopy.isNotBlank()) {
-                        syncWithAppsScript(urlCopy, setDesired = "OFF")
+                        syncWithAppsScript(urlCopy, setDesired = "OFF", forcedIp = "", forcedSsid = "Đã dừng")
                     }
                 } catch (_: Exception) {
                 }
             }
-            saveRuntimeStatus(running = false, ip = getLocalIpv4(), syncMsg = "Đã dừng dịch vụ", errorMsg = "")
+            saveRuntimeStatus(
+                running = false,
+                waiting = false,
+                ip = "",
+                syncMsg = "Đã dừng dịch vụ",
+                errorMsg = ""
+            )
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -119,17 +184,51 @@ class ProxyBridgeService : Service() {
             autoPoll = intent.getBooleanExtra(EXTRA_AUTO_POLL, true)
         }
         intent?.getStringExtra(EXTRA_IP_PREFIX)?.let { ipPrefix = it.trim() }
+        if (intent?.hasExtra(EXTRA_ONLY_MATCH_PREFIX) == true) {
+            onlyMatchPrefix = intent.getBooleanExtra(EXTRA_ONLY_MATCH_PREFIX, true)
+        }
+        if (intent?.hasExtra(EXTRA_AUTO_START_ON_MATCH) == true) {
+            autoStartOnMatch = intent.getBooleanExtra(EXTRA_AUTO_START_ON_MATCH, true)
+        }
 
-        startAsForeground("Đang chạy nền | Cổng $proxyPort")
+        startAsForeground("Đang theo dõi mạng ${ipPrefix.ifEmpty { "Wi-Fi" }} | Cổng $proxyPort")
 
         if (action == ACTION_START_BRIDGE) {
-            startProxyServer()
             syncExecutor.execute {
-                syncWithAppsScript(webhookUrl, setDesired = "ON")
+                val targetIp = getTargetIpv4()
+                if (targetIp.isNotEmpty()) {
+                    inOfficeNetwork.set(true)
+                    startProxyServer(targetIp)
+                    try {
+                        syncWithAppsScript(webhookUrl, setDesired = "ON", forcedIp = targetIp)
+                        lastPushedIp = targetIp
+                    } catch (e: Exception) {
+                        saveRuntimeStatus(
+                            running = proxyRunning.get(),
+                            waiting = false,
+                            ip = targetIp,
+                            syncMsg = "Lỗi đẩy IP lúc ${nowTime()}",
+                            errorMsg = e.message ?: "Network error"
+                        )
+                    }
+                } else {
+                    inOfficeNetwork.set(false)
+                    lastPushedIp = ""
+                    stopProxyServer(updateUi = false)
+                    val label = ipPrefix.ifEmpty { "Wi-Fi" }
+                    updateNotification("Đang chờ Wi-Fi mạng $label để tự đẩy IP...")
+                    saveRuntimeStatus(
+                        running = false,
+                        waiting = true,
+                        ip = "",
+                        syncMsg = "Chưa vào mạng $label — sẽ tự bật & đẩy IP ngay khi bắt đúng Wi-Fi",
+                        errorMsg = ""
+                    )
+                }
             }
         } else if (action == ACTION_SYNC_NOW) {
             syncExecutor.execute {
-                syncWithAppsScript(webhookUrl, setDesired = null)
+                evaluateNetworkAndSync(triggerFromNetworkEvent = false, forceManualSync = true)
             }
         }
 
@@ -140,6 +239,167 @@ class ProxyBridgeService : Service() {
         }
 
         return START_STICKY
+    }
+
+    private fun registerNetworkWatcher() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    refreshWifiIpsFromNetwork(cm, network)
+                    scheduleNetworkCheck()
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    cachedWifiIps = extractIpv4List(linkProperties)
+                    scheduleNetworkCheck()
+                }
+
+                override fun onLost(network: Network) {
+                    cachedWifiIps = emptyList()
+                    scheduleNetworkCheck()
+                }
+            }
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        try {
+            val cb = networkCallback ?: return
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+        networkCallback = null
+    }
+
+    private fun refreshWifiIpsFromNetwork(cm: ConnectivityManager, network: Network) {
+        try {
+            val lp = cm.getLinkProperties(network)
+            if (lp != null) {
+                cachedWifiIps = extractIpv4List(lp)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun extractIpv4List(lp: LinkProperties): List<String> {
+        val list = mutableListOf<String>()
+        for (la in lp.linkAddresses) {
+            val addr = la.address
+            if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                addr.hostAddress?.let { list.add(it) }
+            }
+        }
+        return list
+    }
+
+    private fun scheduleNetworkCheck() {
+        syncExecutor.execute {
+            try {
+                // Cho Wi-Fi on dinh routing trong 800ms sau khi nhan DHCP
+                Thread.sleep(800)
+            } catch (_: InterruptedException) {
+            }
+            evaluateNetworkAndSync(triggerFromNetworkEvent = true, forceManualSync = false)
+        }
+    }
+
+    private fun evaluateNetworkAndSync(triggerFromNetworkEvent: Boolean, forceManualSync: Boolean) {
+        val targetIp = getTargetIpv4()
+
+        // 1. Truong hop KHONG nam trong dai 10.23x (khi bat che do chi nhan mang 10.23x)
+        if (onlyMatchPrefix && ipPrefix.isNotEmpty() && targetIp.isEmpty()) {
+            val wasIn = inOfficeNetwork.getAndSet(false)
+            if (proxyRunning.get()) {
+                stopProxyServer(updateUi = false)
+            }
+            val label = ipPrefix
+            updateNotification("Đang chờ Wi-Fi mạng $label...")
+
+            if (wasIn || forceManualSync) {
+                lastPushedIp = ""
+                if (webhookUrl.isNotBlank()) {
+                    try {
+                        syncWithAppsScript(
+                            baseUrl = webhookUrl,
+                            setDesired = null,
+                            forcedIp = "",
+                            forcedSsid = "Ngoài mạng $label"
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            saveRuntimeStatus(
+                running = false,
+                waiting = true,
+                ip = "",
+                syncMsg = "Ngoài mạng $label (lúc ${nowTime()}) — tự động đẩy khi kết nối lại",
+                errorMsg = ""
+            )
+            return
+        }
+
+        // 2. Truong hop DA NHAN DIEN dung dai 10.23x (hoac tat loc mang)
+        if (targetIp.isEmpty()) {
+            saveRuntimeStatus(
+                running = proxyRunning.get(),
+                waiting = true,
+                ip = "",
+                syncMsg = "Chưa có địa chỉ IP mạng lúc ${nowTime()}",
+                errorMsg = ""
+            )
+            return
+        }
+
+        val wasIn = inOfficeNetwork.getAndSet(true)
+        val ipChanged = targetIp != lastPushedIp
+
+        try {
+            if (!wasIn && autoStartOnMatch) {
+                // Vua vao lai mang 10.23x -> tu bat Proxy va day IP len Google Chat ngay
+                startProxyServer(targetIp)
+                if (webhookUrl.isNotBlank()) {
+                    syncWithAppsScript(webhookUrl, setDesired = "ON", forcedIp = targetIp)
+                    lastPushedIp = targetIp
+                }
+                return
+            }
+
+            if (ipChanged && proxyRunning.get()) {
+                updateNotification("Proxy ĐANG BẬT tại $targetIp:$proxyPort")
+            }
+
+            if (webhookUrl.isNotBlank()) {
+                val desired = syncWithAppsScript(webhookUrl, setDesired = null, forcedIp = targetIp)
+                lastPushedIp = targetIp
+                if (desired == "ON" && !proxyRunning.get()) {
+                    startProxyServer(targetIp)
+                    syncWithAppsScript(webhookUrl, setDesired = null, forcedIp = targetIp)
+                } else if (desired == "OFF" && proxyRunning.get()) {
+                    stopProxyServer(updateUi = true)
+                    syncWithAppsScript(webhookUrl, setDesired = null, forcedIp = targetIp)
+                }
+            } else if (triggerFromNetworkEvent && autoStartOnMatch && !proxyRunning.get()) {
+                startProxyServer(targetIp)
+            }
+        } catch (e: Exception) {
+            saveRuntimeStatus(
+                running = proxyRunning.get(),
+                waiting = false,
+                ip = targetIp,
+                syncMsg = "Lỗi đồng bộ lúc ${nowTime()}",
+                errorMsg = e.message ?: "Network error"
+            )
+        }
     }
 
     private fun startAsForeground(message: String) {
@@ -155,24 +415,8 @@ class ProxyBridgeService : Service() {
         if (pollScheduler != null && !pollScheduler!!.isShutdown) return
         pollScheduler = Executors.newSingleThreadScheduledExecutor()
         pollScheduler?.scheduleWithFixedDelay({
-            try {
-                if (webhookUrl.isNotBlank()) {
-                    val desired = syncWithAppsScript(webhookUrl, setDesired = null)
-                    if (desired == "ON" && !proxyRunning.get()) {
-                        startProxyServer()
-                        syncWithAppsScript(webhookUrl, setDesired = null)
-                    } else if (desired == "OFF" && proxyRunning.get()) {
-                        stopProxyServer()
-                        syncWithAppsScript(webhookUrl, setDesired = null)
-                    }
-                }
-            } catch (e: Exception) {
-                saveRuntimeStatus(
-                    running = proxyRunning.get(),
-                    ip = getLocalIpv4(),
-                    syncMsg = "Lỗi đồng bộ lúc ${nowTime()}",
-                    errorMsg = e.message ?: "Network error"
-                )
+            syncExecutor.execute {
+                evaluateNetworkAndSync(triggerFromNetworkEvent = false, forceManualSync = false)
             }
         }, 3, 4, TimeUnit.SECONDS)
     }
@@ -183,7 +427,7 @@ class ProxyBridgeService : Service() {
     }
 
     @Synchronized
-    private fun startProxyServer() {
+    private fun startProxyServer(knownIp: String = "") {
         if (proxyRunning.get()) return
         try {
             val sock = ServerSocket()
@@ -191,9 +435,15 @@ class ProxyBridgeService : Service() {
             sock.bind(InetSocketAddress("0.0.0.0", proxyPort))
             serverSocket = sock
             proxyRunning.set(true)
-            val ip = getLocalIpv4()
+            val ip = knownIp.ifBlank { getTargetIpv4() }
             updateNotification("Proxy ĐANG BẬT tại $ip:$proxyPort")
-            saveRuntimeStatus(running = true, ip = ip, syncMsg = "Proxy đã bật lúc ${nowTime()}", errorMsg = "")
+            saveRuntimeStatus(
+                running = true,
+                waiting = false,
+                ip = ip,
+                syncMsg = "Proxy đã bật lúc ${nowTime()}",
+                errorMsg = ""
+            )
 
             acceptThread = Thread {
                 while (proxyRunning.get()) {
@@ -211,21 +461,35 @@ class ProxyBridgeService : Service() {
         } catch (e: Exception) {
             proxyRunning.set(false)
             updateNotification("Lỗi mở cổng $proxyPort")
-            saveRuntimeStatus(running = false, ip = getLocalIpv4(), syncMsg = "Không mở được cổng $proxyPort", errorMsg = e.message ?: "")
+            saveRuntimeStatus(
+                running = false,
+                waiting = false,
+                ip = getTargetIpv4(),
+                syncMsg = "Không mở được cổng $proxyPort",
+                errorMsg = e.message ?: ""
+            )
         }
     }
 
     @Synchronized
-    private fun stopProxyServer() {
+    private fun stopProxyServer(updateUi: Boolean = true) {
         proxyRunning.set(false)
         try {
             serverSocket?.close()
         } catch (_: Exception) {
         }
         serverSocket = null
-        val ip = getLocalIpv4()
-        updateNotification("Proxy ĐANG TẮT (Đang chờ lệnh từ Google Chat)")
-        saveRuntimeStatus(running = false, ip = ip, syncMsg = "Proxy đã tắt lúc ${nowTime()}", errorMsg = "")
+        if (updateUi) {
+            val ip = getTargetIpv4()
+            updateNotification("Proxy ĐANG TẮT (Đang chờ lệnh từ Google Chat)")
+            saveRuntimeStatus(
+                running = false,
+                waiting = false,
+                ip = ip,
+                syncMsg = "Proxy đã tắt lúc ${nowTime()}",
+                errorMsg = ""
+            )
+        }
     }
 
     private fun handleClient(client: Socket) {
@@ -351,12 +615,17 @@ class ProxyBridgeService : Service() {
         }
     }
 
-    private fun syncWithAppsScript(baseUrl: String, setDesired: String?): String? {
+    private fun syncWithAppsScript(
+        baseUrl: String,
+        setDesired: String?,
+        forcedIp: String? = null,
+        forcedSsid: String? = null
+    ): String? {
         if (baseUrl.isBlank()) return null
 
-        val ip = getLocalIpv4()
-        val ssid = getWifiSsid()
-        val running = if (proxyRunning.get()) "1" else "0"
+        val ip = forcedIp ?: getTargetIpv4()
+        val ssid = forcedSsid ?: getWifiSsid()
+        val running = if (proxyRunning.get() && ip.isNotEmpty()) "1" else "0"
 
         val sep = if (baseUrl.contains("?")) "&" else "?"
         val sb = StringBuilder(baseUrl)
@@ -373,12 +642,15 @@ class ProxyBridgeService : Service() {
         val responseText = httpGetWithRedirect(sb.toString())
         val json = JSONObject(responseText)
         val desired = json.optString("desiredState", "")
-        saveRuntimeStatus(
-            running = proxyRunning.get(),
-            ip = ip,
-            syncMsg = "Đồng bộ OK lúc ${nowTime()} (Lệnh Chat: ${desired.ifEmpty { "?" }})",
-            errorMsg = ""
-        )
+        if (ip.isNotEmpty()) {
+            saveRuntimeStatus(
+                running = proxyRunning.get(),
+                waiting = false,
+                ip = ip,
+                syncMsg = "Đồng bộ OK lúc ${nowTime()} (Lệnh Chat: ${desired.ifEmpty { "?" }})",
+                errorMsg = ""
+            )
+        }
         return desired.ifEmpty { null }
     }
 
@@ -409,31 +681,64 @@ class ProxyBridgeService : Service() {
         return "{}"
     }
 
-    private fun getLocalIpv4(): String {
-        val candidates = mutableListOf<String>()
+    private fun getTargetIpv4(): String {
+        val allCandidates = LinkedHashSet<String>()
+
+        // 1. Uu tien IP tu LinkProperties cua Wi-Fi Callback
+        for (ip in cachedWifiIps) {
+            if (ip.isNotBlank()) allCandidates.add(ip)
+        }
+
+        // 2. Kiem tra them activeNetwork tu ConnectivityManager
         try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return ""
-            for (intf in interfaces) {
-                if (!intf.isUp || intf.isLoopback) continue
-                val name = intf.name.lowercase(Locale.US)
-                val addrs = intf.inetAddresses
-                for (addr in addrs) {
-                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        val host = addr.hostAddress ?: continue
-                        if (ipPrefix.isNotEmpty() && host.startsWith(ipPrefix)) {
-                            return host
-                        }
-                        if (name.startsWith("wlan") || name.startsWith("wifi")) {
-                            candidates.add(0, host)
-                        } else {
-                            candidates.add(host)
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val activeNet = cm.activeNetwork
+            val caps = activeNet?.let { cm.getNetworkCapabilities(it) }
+            if (activeNet != null && caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                val lp = cm.getLinkProperties(activeNet)
+                if (lp != null) {
+                    for (ip in extractIpv4List(lp)) {
+                        allCandidates.add(ip)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // 3. Quet tat ca NetworkInterface (uu tien giao dien wlan/wifi)
+        val nonWifiCandidates = mutableListOf<String>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            if (interfaces != null) {
+                for (intf in interfaces) {
+                    if (!intf.isUp || intf.isLoopback) continue
+                    val name = intf.name.lowercase(Locale.US)
+                    val addrs = intf.inetAddresses
+                    for (addr in addrs) {
+                        if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                            val host = addr.hostAddress ?: continue
+                            if (name.startsWith("wlan") || name.startsWith("wifi")) {
+                                allCandidates.add(host)
+                            } else {
+                                nonWifiCandidates.add(host)
+                            }
                         }
                     }
                 }
             }
         } catch (_: Exception) {
         }
-        return candidates.firstOrNull() ?: ""
+
+        allCandidates.addAll(nonWifiCandidates)
+
+        val pattern = ipPrefix.trim()
+        if (pattern.isNotEmpty()) {
+            val matched = allCandidates.firstOrNull { matchesIpPattern(it, pattern) }
+            if (matched != null) return matched
+            if (onlyMatchPrefix) return ""
+        }
+
+        return allCandidates.firstOrNull() ?: ""
     }
 
     @Suppress("DEPRECATION")
@@ -442,15 +747,22 @@ class ProxyBridgeService : Service() {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             val raw = wm.connectionInfo?.ssid ?: ""
             val cleaned = raw.trim('"')
-            if (cleaned == "<unknown ssid>") "Wi-Fi" else cleaned
+            if (cleaned.isBlank() || cleaned == "<unknown ssid>") "Wi-Fi" else cleaned
         } catch (_: Exception) {
-            ""
+            "Wi-Fi"
         }
     }
 
-    private fun saveRuntimeStatus(running: Boolean, ip: String, syncMsg: String, errorMsg: String) {
+    private fun saveRuntimeStatus(
+        running: Boolean,
+        waiting: Boolean,
+        ip: String,
+        syncMsg: String,
+        errorMsg: String
+    ) {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putBoolean(KEY_STATUS_RUNNING, running)
+            .putBoolean(KEY_STATUS_WAITING, waiting)
             .putString(KEY_STATUS_IP, ip)
             .putString(KEY_STATUS_SYNC, syncMsg)
             .putString(KEY_STATUS_ERROR, errorMsg)
@@ -507,7 +819,8 @@ class ProxyBridgeService : Service() {
     }
 
     override fun onDestroy() {
-        stopProxyServer()
+        unregisterNetworkWatcher()
+        stopProxyServer(updateUi = false)
         stopPollLoop()
         releaseWakeLock()
         clientPool.shutdownNow()

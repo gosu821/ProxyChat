@@ -1,18 +1,15 @@
-=== HUONG DAN BUILD APK TU DONG (KHONG CAN CAI ANDROID STUDIO) ===
+=== PROXYCHATBRIDGE ANDROID v1.1 (TU NHAN DIEN MANG 10.23x) ===
 
-Cach 1: Build APK mien phi tren GitHub Actions (2 phut co file .apk)
-1. Giai nen file ProxyChatBridge-Android-Project.zip ra 1 thu muc.
-2. Dang nhap github.com -> tao 1 Repository moi (chon Private).
-3. Push hoac keo-tha toan bo file ben trong thu muc ProxyChatBridge (bao gom ca thu muc .github) len repo.
-4. Vao tab "Actions" tren GitHub -> chon workflow "Build ProxyChatBridge APK" -> cho khoang 2 phut bao xanh.
-5. Tai file artifact "ProxyChatBridge-debug-apk" -> giai nen lay app-debug.apk cai vao dien thoai Android.
+DIEM MOI TRONG BAN v1.1:
+1. Mac dinh nhan dien dai mang "10.23x" (tu 10.230.x.x den 10.239.x.x), ho tro nhieu dai cach nhau dau phay.
+2. Dung ConnectivityManager.NetworkCallback lang nghe Wi-Fi theo thoi gian thuc:
+   - Vua ket noi Wi-Fi 10.23x (hoac doi IP DHCP) -> tu dong bat Proxy va day IP moi len Google Chat ngay.
+   - Khi roi mang 10.23x (ra 4G/5G hoac Wi-Fi nha) -> khong day nham IP la, tam tat Proxy va bao trang thai cho mang 10.23x de Extension tren laptop tu chuyen ve Direct.
+3. Giu che do cho nen (Standby) de sang hom sau vao cong ty la tu bat & day IP khong can mo app.
 
-Cach 2: Build tren Android Studio (neu may tinh da cai Android Studio)
-1. Giai nen file zip -> mo Android Studio -> Open thu muc ProxyChatBridge.
-2. Cho Gradle Sync xong -> chon Build -> Build Bundle(s) / APK(s) -> Build APK(s).
-
-=== CAU HINH GOOGLE APPS SCRIPT ===
-1. Mo du an Apps Script cua bot Google Chat ban da tao o buoc 1.
-2. Dan noi dung trong google_apps_script/Code.gs va appsscript.json vao du an do.
-3. Bam Deploy -> New deployment -> chon Web app -> Execute as: Me -> Who has access: Anyone -> copy URL ket thuc bang /exec.
-4. Dan URL do vao app ProxyChatBridge tren dien thoai -> bam "BAT PROXY & DAY IP LEN GOOGLE CHAT".
+CACH BUILD FILE APK (2 PHUT TREN GITHUB ACTIONS):
+1. Giai nen file ProxyChatBridge-Android-Project-v1.1.zip.
+2. Tai de toan bo thu muc/tep ben trong "ProxyChatBridge" (giu nguyen thu muc .github) len repo GitHub cua ban.
+3. Vao tab Actions -> cho workflow "Build ProxyChatBridge APK" chay xong -> tai Artifact "ProxyChatBridge-debug-apk".
+4. Cai de file app-debug.apk len dien thoai Android (khong mat URL da luu).
+   Luu y: Neu truoc day o so 3 dang luu "10.239.", hay sua thanh "10.23x" roi bam "BAT DICH VU & TU DAY IP 10.23x".

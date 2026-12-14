@@ -2,16 +2,19 @@ var CONFIG_ = {
   ADMIN_EMAIL: "tungntt@fih-foxconn.com",
   ALLOWED_DOMAIN: "@fih-foxconn.com",
   DEFAULT_MAX_USERS: 5,
-  AUTO_DELETE_MS: 5000,   // Tu xoa lenh nhanh sau 5 giay
-  PANEL_EXPIRE_SEC: 60,   // Tu quet xoa bang tuong tac neu quen dong sau 60 giay
-  ONLINE_WINDOW_MS: 45000,// Coi Extension dang online neu dong bo trong vong 45 giay
-  CLEAN_ALL_IN_5S: false, // Doi thanh true neu muon MOI tin nhan bot deu xoa sau 5 giay
-  // Bat buoc dong nghiep da duoc moi vao Google Chat Space va go /status hoac /run it nhat 1 lan
-  REQUIRE_SPACE_ACTIVATION: true,
-  // Dan Web App URL (/exec) cua ban vao day de bat nut "Tu ket noi 1-Click" trong Google Chat
-  WEB_APP_URL: "",
-  // Dan link cai Extension (Edge Add-ons Unlisted / Chrome Web Store Unlisted / Firefox .xpi / Drive .zip)
-  EXT_INSTALL_URL: ""
+  AUTO_DELETE_MS: 5000,      // Tu xoa lenh nhanh sau 5 giay
+  PANEL_EXPIRE_SEC: 60,      // Tu quet xoa bang tuong tac neu quen dong sau 60 giay
+  SPACE_CACHE_SEC: 30,       // Cache danh sach thanh vien Space trong 30 giay
+  ACTIVE_WINDOW_MS: 45000,   // Coi user dang chay neu dien thoai bao co luu luong trong 45s gan nhat
+  CLEAN_ALL_IN_5S: false,    // Doi thanh true neu muon MOI tin nhan bot deu xoa sau 5 giay
+  // Bat buoc xac thuc User/Pass (HTTP 407) tren dien thoai
+  REQUIRE_PROXY_AUTH: true,
+  // Tu dong thu hoi quyen Proxy neu thanh vien roi khoi Space (can Admin go "bind" 1 lan trong Space)
+  AUTO_SYNC_SPACE_MEMBERS: true,
+  // (Tuy chon) Dan co dinh Space ID dang "spaces/AAAA..."; de trong bot se tu luu khi Admin go "bind" hoac "panel"
+  SPACE_NAME: "",
+  // Link cai Proxy Switcher and Manager chinh chu tren Store
+  PROXY_SWITCHER_URL: "https://chromewebstore.google.com/detail/proxy-switcher-and-manage/onnfghpihccifgojkpnnncpagjcdbjod?hl=en"
 };
 
 function getProp_() {
@@ -22,31 +25,51 @@ function nowVn_() {
   return new Date().toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" });
 }
 
-function getWebAppUrl_() {
-  if (CONFIG_.WEB_APP_URL && CONFIG_.WEB_APP_URL.indexOf("http") === 0) {
-    return CONFIG_.WEB_APP_URL.trim();
-  }
-  var saved = getProp_().getProperty("WEB_APP_URL");
-  if (saved && saved.indexOf("http") === 0) return saved.trim();
-  try {
-    var autoUrl = ScriptApp.getService().getUrl();
-    if (autoUrl && autoUrl.indexOf("/exec") !== -1) return autoUrl;
-  } catch (e) {}
-  return "";
+function normalizeUserId_(rawId) {
+  var s = String(rawId || "").trim();
+  if (!s) return "";
+  if (s.indexOf("users/") === 0) s = s.substring(6);
+  return s;
 }
 
-function getExtInstallUrl_() {
-  if (CONFIG_.EXT_INSTALL_URL && CONFIG_.EXT_INSTALL_URL.indexOf("http") === 0) {
-    return CONFIG_.EXT_INSTALL_URL.trim();
-  }
-  var saved = getProp_().getProperty("EXT_INSTALL_URL");
-  return (saved && saved.indexOf("http") === 0) ? saved.trim() : "";
+function emailToUsername_(email) {
+  var clean = String(email || "").trim().toLowerCase();
+  var idx = clean.indexOf("@");
+  return idx > 0 ? clean.substring(0, idx) : clean;
 }
 
-function buildMagicSetupUrl_(email) {
-  var base = getWebAppUrl_();
-  if (!base || !email) return "";
-  return base + "?action=ext_setup&email=" + encodeURIComponent(email);
+function generateProxyPass_() {
+  var chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  var out = "";
+  for (var i = 0; i < 6; i++) {
+    out += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return out;
+}
+
+function getPrimarySpaceName_() {
+  if (CONFIG_.SPACE_NAME && CONFIG_.SPACE_NAME.indexOf("spaces/") === 0) {
+    return CONFIG_.SPACE_NAME.trim();
+  }
+  return String(getProp_().getProperty("PRIMARY_SPACE_NAME") || "").trim();
+}
+
+function setPrimarySpaceName_(spaceName) {
+  var clean = String(spaceName || "").trim();
+  if (clean.indexOf("spaces/") === 0) {
+    getProp_().setProperty("PRIMARY_SPACE_NAME", clean);
+    CacheService.getScriptCache().remove("SPACE_MEMBERS_CACHE");
+  }
+  return getPrimarySpaceName_();
+}
+
+function maybeBindPrimarySpace_(event, isAdmin) {
+  if (!isAdmin || isDmSpace_(event)) return;
+  var space = extractSpace_(event);
+  if (!space || !space.name) return;
+  if (!getPrimarySpaceName_()) {
+    setPrimarySpaceName_(space.name);
+  }
 }
 
 function getMaxUsers_() {
@@ -112,50 +135,98 @@ function saveTrackedUsers_(usersObj) {
   getProp_().setProperty("TRACKED_USERS", JSON.stringify(usersObj));
 }
 
-function getAdminExtState_() {
-  var raw = getProp_().getProperty("ADMIN_EXT_STATE");
+function getBlockedUsers_() {
+  var raw = getProp_().getProperty("BLOCKED_USERS");
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveBlockedUsers_(obj) {
+  getProp_().setProperty("BLOCKED_USERS", JSON.stringify(obj));
+}
+
+function getAdminProxyCred_() {
+  var raw = getProp_().getProperty("ADMIN_PROXY_CRED");
   if (raw) {
     try {
       var parsed = JSON.parse(raw);
-      if (parsed && parsed.email) return parsed;
+      if (parsed && parsed.username && parsed.password) return parsed;
     } catch (e) {}
   }
+  var email = CONFIG_.ADMIN_EMAIL.toLowerCase();
   var init = {
-    email: CONFIG_.ADMIN_EMAIL.toLowerCase(),
-    browserDesired: false,
-    extRunning: false,
-    stateVersion: 1,
-    lastHeartbeat: "",
-    lastHeartbeatMs: 0,
-    browserName: ""
+    email: email,
+    username: emailToUsername_(email),
+    password: generateProxyPass_(),
+    chatUserId: "",
+    displayName: "Admin"
   };
-  saveAdminExtState_(init);
+  saveAdminProxyCred_(init);
   return init;
 }
 
-function saveAdminExtState_(st) {
-  getProp_().setProperty("ADMIN_EXT_STATE", JSON.stringify(st));
+function saveAdminProxyCred_(cred) {
+  getProp_().setProperty("ADMIN_PROXY_CRED", JSON.stringify(cred));
 }
 
-function isUserExtOnline_(u) {
-  if (!u || !u.lastHeartbeatMs) return false;
-  return (Date.now() - Number(u.lastHeartbeatMs)) <= CONFIG_.ONLINE_WINDOW_MS;
+// Luu danh sach nguoi dung dang co luu luong thuc te do App Android bao cao len
+function getActiveProxyClients_() {
+  var raw = getProp_().getProperty("ACTIVE_PROXY_CLIENTS");
+  if (!raw) return { reportedAtMs: 0, reportedAt: "", clients: {} };
+  try {
+    var parsed = JSON.parse(raw);
+    return {
+      reportedAtMs: Number(parsed.reportedAtMs || 0),
+      reportedAt: parsed.reportedAt || "",
+      clients: parsed.clients || {}
+    };
+  } catch (e) {
+    return { reportedAtMs: 0, reportedAt: "", clients: {} };
+  }
 }
 
-function hasEverConnectedExt_(u) {
-  return Boolean(u && Number(u.lastHeartbeatMs) > 0);
+function parseAndSaveActiveClients_(rawClientsStr) {
+  var map = {};
+  var str = String(rawClientsStr || "").trim();
+  if (str) {
+    var entries = str.split(",");
+    for (var i = 0; i < entries.length && i < 50; i++) {
+      var parts = entries[i].split("|");
+      var u = String(parts[0] || "").trim().toLowerCase();
+      if (!u) continue;
+      map[u] = {
+        username: u,
+        clientIp: String(parts[1] || "").trim(),
+        conns: Math.max(0, Number(parts[2] || 0)),
+        idleSec: Math.max(0, Number(parts[3] || 0))
+      };
+    }
+  }
+  var payload = {
+    reportedAtMs: Date.now(),
+    reportedAt: nowVn_(),
+    clients: map
+  };
+  getProp_().setProperty("ACTIVE_PROXY_CLIENTS", JSON.stringify(payload));
+  return payload;
 }
 
-function countActiveBrowserUsers_(usersObj) {
-  var count = 0;
-  Object.keys(usersObj).forEach(function(k) {
-    var u = usersObj[k];
-    if (isUserExtOnline_(u) && u.extRunning) count++;
-  });
-  return count;
+function getLiveClientForUser_(username, activeData, report) {
+  if (!report || !report.running) return null;
+  if (!activeData || !activeData.reportedAtMs) return null;
+  if ((Date.now() - activeData.reportedAtMs) > CONFIG_.ACTIVE_WINDOW_MS) return null;
+  var key = String(username || "").trim().toLowerCase();
+  var c = activeData.clients && activeData.clients[key] ? activeData.clients[key] : null;
+  if (!c) return null;
+  if (c.conns > 0 || c.idleSec <= 45) return c;
+  return null;
 }
 
-// ===== CHAT REST API & HANG DOI AUTO-CLEAN =====
+// ===== CHAT REST API: TOKEN, SPACE MEMBERS & AUTO-CLEAN =====
 
 function base64Url_(input) {
   var bytes = (typeof input === "string") ? Utilities.newBlob(input).getBytes() : input;
@@ -200,6 +271,92 @@ function getChatBotToken_() {
   var token = (JSON.parse(res.getContentText()) || {}).access_token || "";
   if (token) cache.put("CHAT_BOT_TOKEN", token, 3000);
   return token;
+}
+
+function fetchSpaceMembers_(forceRefresh) {
+  var spaceName = getPrimarySpaceName_();
+  if (!spaceName) {
+    return { ok: false, spaceName: "", members: [], byId: {}, byEmail: {}, error: "Chưa liên kết Space." };
+  }
+
+  var cache = CacheService.getScriptCache();
+  if (!forceRefresh) {
+    var cachedStr = cache.get("SPACE_MEMBERS_CACHE");
+    if (cachedStr) {
+      try {
+        var cachedObj = JSON.parse(cachedStr);
+        if (cachedObj && cachedObj.spaceName === spaceName) return cachedObj;
+      } catch (e) {}
+    }
+  }
+
+  var token = getChatBotToken_();
+  if (!token) {
+    return { ok: false, spaceName: spaceName, members: [], byId: {}, byEmail: {}, error: "Thiếu SA_JSON." };
+  }
+
+  var members = [];
+  var byId = {};
+  var byEmail = {};
+  var pageToken = "";
+  var pages = 0;
+
+  try {
+    do {
+      var url = "https://chat.googleapis.com/v1/" + spaceName + "/members?pageSize=100&filter=" +
+        encodeURIComponent('member.type = "HUMAN"');
+      if (pageToken) url += "&pageToken=" + encodeURIComponent(pageToken);
+
+      var res = UrlFetchApp.fetch(url, {
+        method: "get",
+        headers: { Authorization: "Bearer " + token },
+        muteHttpExceptions: true
+      });
+      var code = res.getResponseCode();
+      if (code < 200 || code >= 300) {
+        Logger.log("List members error (" + code + "): " + res.getContentText());
+        return { ok: false, spaceName: spaceName, members: [], byId: {}, byEmail: {}, error: "HTTP " + code };
+      }
+
+      var data = JSON.parse(res.getContentText());
+      var list = (data && Array.isArray(data.memberships)) ? data.memberships : [];
+      for (var i = 0; i < list.length; i++) {
+        var m = list[i];
+        var usr = m && m.member ? m.member : null;
+        if (!usr || usr.type !== "HUMAN") continue;
+        var st = String(m.state || "JOINED").toUpperCase();
+        if (st !== "JOINED") continue;
+
+        var uid = normalizeUserId_(usr.name);
+        var em = String(usr.email || "").trim().toLowerCase();
+        var item = {
+          userId: uid,
+          displayName: usr.displayName ? String(usr.displayName) : "",
+          email: em
+        };
+        members.push(item);
+        if (uid) byId[uid] = item;
+        if (em) byEmail[em] = item;
+      }
+
+      pageToken = data && data.nextPageToken ? String(data.nextPageToken) : "";
+      pages++;
+    } while (pageToken && pages < 5);
+
+    var result = {
+      ok: true,
+      spaceName: spaceName,
+      members: members,
+      byId: byId,
+      byEmail: byEmail,
+      fetchedAt: nowVn_()
+    };
+    cache.put("SPACE_MEMBERS_CACHE", JSON.stringify(result), CONFIG_.SPACE_CACHE_SEC);
+    return result;
+  } catch (err) {
+    Logger.log("fetchSpaceMembers_ error: " + String(err));
+    return { ok: false, spaceName: spaceName, members: [], byId: {}, byEmail: {}, error: String(err) };
+  }
 }
 
 function createChatMessage_(spaceName, messageObj, viewerName, isDm) {
@@ -384,7 +541,7 @@ function sendCleanMessage_(spaceName, userKey, messageObj, viewerName, isDm, aut
   return true;
 }
 
-// ===== TRICH XUAT DU LIEU, PHAN QUYEN & TRANG THAI BROWSER =====
+// ===== TRICH XUAT DU LIEU, PHAN QUYEN & CAP TAI KHOAN PROXY (AUTH 407) =====
 
 function extractActor_(event, allowMessageSender) {
   var u = null;
@@ -396,6 +553,8 @@ function extractActor_(event, allowMessageSender) {
   }
   return {
     name: u && u.name ? String(u.name) : "",
+    userId: normalizeUserId_(u && u.name ? u.name : ""),
+    displayName: u && u.displayName ? String(u.displayName) : "",
     email: u && u.email ? String(u.email).trim().toLowerCase() : ""
   };
 }
@@ -428,13 +587,29 @@ function isValidCompanyEmail_(email) {
   return Boolean(email) && email.length > suffix.length && email.slice(-suffix.length) === suffix;
 }
 
-function authorizeAndTrack_(email) {
+function authorizeAndTrack_(actor) {
+  var email = actor.email;
+  var uid = actor.userId;
+  var dName = actor.displayName || "";
+
   if (email === CONFIG_.ADMIN_EMAIL.toLowerCase()) {
-    return { allowed: true, isAdmin: true, userRecord: getAdminExtState_() };
+    var adm = getAdminProxyCred_();
+    if (uid && adm.chatUserId !== uid) {
+      adm.chatUserId = uid;
+      if (dName) adm.displayName = dName;
+      saveAdminProxyCred_(adm);
+    }
+    return { allowed: true, isAdmin: true, userRecord: adm };
   }
   if (!isValidCompanyEmail_(email)) {
     return { allowed: false, error: "Chỉ hỗ trợ email đuôi " + CONFIG_.ALLOWED_DOMAIN + "." };
   }
+
+  var blocked = getBlockedUsers_();
+  if (blocked[email]) {
+    return { allowed: false, error: "Tài khoản Proxy của bạn đang bị Admin khóa. Liên hệ " + CONFIG_.ADMIN_EMAIL + "." };
+  }
+
   var maxUsers = getMaxUsers_();
   var lock = LockService.getScriptLock();
   lock.tryLock(3000);
@@ -444,26 +619,26 @@ function authorizeAndTrack_(email) {
     if (users[email]) {
       users[email].lastSeen = now;
       users[email].hits = (users[email].hits || 0) + 1;
-      if (typeof users[email].browserDesired !== "boolean") users[email].browserDesired = false;
-      if (!users[email].stateVersion) users[email].stateVersion = 1;
+      if (uid) users[email].chatUserId = uid;
+      if (dName) users[email].displayName = dName;
+      if (!users[email].username) users[email].username = emailToUsername_(email);
+      if (!users[email].password) users[email].password = generateProxyPass_();
     } else {
       if (Object.keys(users).length >= maxUsers) {
         return {
           allowed: false,
-          error: "Đã đủ giới hạn " + maxUsers + "/" + maxUsers + " người dùng. Liên hệ " + CONFIG_.ADMIN_EMAIL + " để mở thêm slot."
+          error: "Đã đủ giới hạn " + maxUsers + "/" + maxUsers + " tài khoản Proxy. Liên hệ " + CONFIG_.ADMIN_EMAIL + " để mở thêm slot."
         };
       }
       users[email] = {
         email: email,
+        username: emailToUsername_(email),
+        password: generateProxyPass_(),
+        chatUserId: uid,
+        displayName: dName,
         firstSeen: now,
         lastSeen: now,
-        hits: 1,
-        browserDesired: false,
-        extRunning: false,
-        stateVersion: 1,
-        lastHeartbeat: "",
-        lastHeartbeatMs: 0,
-        browserName: ""
+        hits: 1
       };
     }
     saveTrackedUsers_(users);
@@ -473,28 +648,57 @@ function authorizeAndTrack_(email) {
   }
 }
 
-function setUserBrowserDesired_(email, isAdmin, desiredBool) {
-  var lock = LockService.getScriptLock();
-  lock.tryLock(3000);
-  try {
-    if (isAdmin) {
-      var adm = getAdminExtState_();
-      adm.browserDesired = Boolean(desiredBool);
-      adm.stateVersion = (Number(adm.stateVersion) || 1) + 1;
-      saveAdminExtState_(adm);
-      return adm;
-    }
-    var users = getTrackedUsers_();
+function buildAllowedCredentialsForPhone_() {
+  var list = [];
+  var adm = getAdminProxyCred_();
+  list.push({
+    u: adm.username,
+    e: adm.email,
+    p: adm.password,
+    admin: true
+  });
+
+  var users = getTrackedUsers_();
+  var blocked = getBlockedUsers_();
+  var spaceInfo = CONFIG_.AUTO_SYNC_SPACE_MEMBERS ? fetchSpaceMembers_(false) : { ok: false, byId: {}, byEmail: {} };
+  var changed = false;
+
+  Object.keys(users).forEach(function(email) {
+    if (blocked[email]) return;
     var u = users[email];
-    if (!u) return null;
-    u.browserDesired = Boolean(desiredBool);
-    u.stateVersion = (Number(u.stateVersion) || 1) + 1;
-    u.lastSeen = nowVn_();
+    if (!u) return;
+
+    // Neu da lien ket Space va bi xoa khoi Space -> tu dong loai khoi danh sach cap quyen tren dien thoai
+    var uid = normalizeUserId_(u.chatUserId);
+    if (CONFIG_.AUTO_SYNC_SPACE_MEMBERS && spaceInfo.ok && uid) {
+      var stillInSpace = Boolean(spaceInfo.byId[uid] || spaceInfo.byEmail[email]);
+      if (!stillInSpace) {
+        delete users[email];
+        changed = true;
+        return;
+      }
+    }
+
+    if (!u.username) {
+      u.username = emailToUsername_(email);
+      changed = true;
+    }
+    if (!u.password) {
+      u.password = generateProxyPass_();
+      changed = true;
+    }
+    list.push({
+      u: u.username,
+      e: email,
+      p: u.password,
+      admin: false
+    });
+  });
+
+  if (changed) {
     saveTrackedUsers_(users);
-    return u;
-  } finally {
-    lock.releaseLock();
   }
+  return list;
 }
 
 function extractParam_(event, key) {
@@ -545,24 +749,17 @@ function wrapSilentAck_(toastText) {
   };
 }
 
-// ===== GIAO DIEN THE GOOGLE CHAT (KHONG CAN KEY) =====
+// ===== GIAO DIEN THE GOOGLE CHAT (DUNG VOI PROXY SWITCHER TREN STORE) =====
 
 function buildLauncherCard_() {
-  var extUrl = getExtInstallUrl_();
   var buttons = [{
-    text: "Mở bảng Proxy (Chỉ mình bạn thấy)",
+    text: "Mở bảng Proxy & Lấy User/Pass",
     onClick: { action: { function: "onOpenPrivatePanel" } }
   }];
-
-  if (extUrl) {
+  if (CONFIG_.PROXY_SWITCHER_URL) {
     buttons.push({
-      text: "Cài Extension trình duyệt",
-      onClick: { openLink: { url: extUrl } }
-    });
-  } else {
-    buttons.push({
-      text: "Hướng dẫn cài Extension",
-      onClick: { action: { function: "onOpenInstallGuide" } }
+      text: "Cài Proxy Switcher (Store)",
+      onClick: { openLink: { url: CONFIG_.PROXY_SWITCHER_URL } }
     });
   }
 
@@ -572,13 +769,13 @@ function buildLauncherCard_() {
       card: {
         header: {
           title: "Foxconn Proxy Hub",
-          subtitle: "Không cần Key — Cài Extension 1 lần rồi dùng /run, /stop"
+          subtitle: "Cài Proxy Switcher từ Store → nhập IP + User/Pass riêng của bạn"
         },
         sections: [{
           widgets: [
             {
               textParagraph: {
-                text: "Thành viên trong Space được dùng trực tiếp: bấm <b>Cài Extension</b> rồi bấm <b>Tự kết nối 1-Click</b> trong bảng Proxy (không cần nhập Key)."
+                text: "Bấm <b>Mở bảng Proxy</b> (hoặc gõ <b>/status</b>) để xem IP hiện tại cùng <b>Username / Password</b> riêng (chỉ mình bạn thấy). Proxy tự chặn người không có tài khoản hợp lệ."
               }
             },
             { buttonList: { buttons: buttons } }
@@ -596,54 +793,44 @@ function buildQuickReplyText_(cmd, isAdmin, userRec, noteText) {
   var runningText = (report && report.running) ? "ĐANG BẬT" : "ĐANG TẮT";
   var timeText = (report && report.updatedAt) ? report.updatedAt : "Chưa cập nhật";
   var sec = Math.round(CONFIG_.AUTO_DELETE_MS / 1000);
-  var browserLabel = (userRec && userRec.browserDesired) ? "ĐANG CHẠY (/run)" : "ĐANG TẮT (/stop)";
-  var installHint = hasEverConnectedExt_(userRec)
-    ? ""
-    : "\n💡 _Chưa cài Extension? Gõ *install* hoặc bấm thẻ Foxconn Proxy Hub để cài & tự kết nối 1-Click (không cần Key)._";
+  var uname = (userRec && userRec.username) ? userRec.username : "-";
+  var upass = (userRec && userRec.password) ? userRec.password : "-";
 
   if (noteText) {
-    return { text: noteText + installHint + "\n_(Tự xóa sau " + sec + "s)_" };
+    return { text: noteText + "\n_(Tự xóa sau " + sec + "s)_" };
   }
   if (cmd === "PING") {
     return {
-      text: "*PONG!* `" + endpoint + "` | Server: " + runningText + "\nTrình duyệt của bạn: *" + browserLabel + "*\nCập nhật: " + timeText + installHint + "\n_(Tự xóa sau " + sec + "s)_"
+      text: "*PONG!* `" + endpoint + "` | Server: " + runningText + "\nCập nhật: " + timeText + "\n_(Tự xóa sau " + sec + "s)_"
     };
   }
   var extra = isAdmin ? (" | Lệnh ĐT: " + desired) : "";
   return {
-    text: "*Proxy:* `" + endpoint + "`\n*Điện thoại:* " + ((report && report.ssid) ? report.ssid : "Wi-Fi") + " | " + runningText + extra + "\n*Trình duyệt của bạn:* " + browserLabel + "\n*Cập nhật:* " + timeText + installHint + "\n_(Tự xóa sau " + sec + "s)_"
+    text: "*Proxy:* `" + endpoint + "`\n*Trạng thái:* " + ((report && report.ssid) ? report.ssid : "Wi-Fi") + " | " + runningText + extra + "\n*Tài khoản của bạn:* `" + uname + "` / `" + upass + "`\n*Cập nhật:* " + timeText + "\n_(Tự xóa sau " + sec + "s — bấm thẻ Hub nếu cần giữ lâu hơn để copy)_"
   };
 }
 
 function buildPrivateCard_(isAdmin, userRec, viewMode, noteText) {
-  var mode = (viewMode === "PING" || viewMode === "INSTALL" || (viewMode === "USERS" && isAdmin)) ? viewMode : "STATUS";
+  var mode = (viewMode === "PING" || (viewMode === "USERS" && isAdmin)) ? viewMode : "STATUS";
   var desired = getDesiredState_();
   var report = getDeviceReport_();
+  var activeData = getActiveProxyClients_();
   var endpoint = (report && report.ip) ? (report.ip + ":" + report.port) : "Chưa có IP từ điện thoại";
   var runningText = (report && report.running) ? "ĐANG BẬT" : "ĐANG TẮT";
   var timeText = (report && report.updatedAt) ? report.updatedAt : "Chưa cập nhật";
-  var userEmail = (userRec && userRec.email) ? userRec.email : "";
-  var bDesired = Boolean(userRec && userRec.browserDesired);
-  var bOnline = isUserExtOnline_(userRec);
-  var everConnected = hasEverConnectedExt_(userRec);
-  var extUrl = getExtInstallUrl_();
-  var magicUrl = buildMagicSetupUrl_(userEmail);
-
-  var browserStatusText = bOnline
-    ? (userRec.extRunning ? "🟢 Đang dùng qua Extension" : "⚪ Extension online (Đang tắt)")
-    : (everConnected
-      ? (bDesired ? "🟡 Đã bật /run (Mở trình duyệt để đồng bộ)" : "⚪ Đang tắt (/stop)")
-      : "🟠 Chưa cài Extension trên trình duyệt");
+  var uname = (userRec && userRec.username) ? userRec.username : "-";
+  var upass = (userRec && userRec.password) ? userRec.password : "-";
+  var myLive = getLiveClientForUser_(uname, activeData, report);
+  var myConnText = myLive
+    ? ("🟢 Đang kết nối (" + myLive.conns + " luồng • IP: " + (myLive.clientIp || "LAN") + ")")
+    : "⚪ Chưa thấy lưu lượng từ tài khoản này";
 
   var items = [
-    { text: "Xem IP & Trạng thái (/status)", value: "STATUS", selected: mode === "STATUS" },
-    { text: "Cài & Tự kết nối Extension", value: "INSTALL", selected: mode === "INSTALL" },
-    { text: "Bật Proxy trình duyệt (/run)", value: "RUN", selected: false },
-    { text: "Tắt Proxy trình duyệt (/stop)", value: "STOP", selected: false },
+    { text: "Xem IP & Tài khoản Proxy (/status)", value: "STATUS", selected: mode === "STATUS" },
     { text: "Ping kiểm tra (/ping)", value: "PING", selected: mode === "PING" }
   ];
   if (isAdmin) {
-    items.push({ text: "[Admin] Theo dõi & Giới hạn (/user)", value: "USERS", selected: mode === "USERS" });
+    items.push({ text: "[Admin] Ai đang dùng & Khóa (/user)", value: "USERS", selected: mode === "USERS" });
     items.push({ text: "[Admin] Bật Server điện thoại (/start)", value: "START", selected: false });
     items.push({ text: "[Admin] Tắt Server điện thoại (/off)", value: "OFF", selected: false });
   }
@@ -658,48 +845,40 @@ function buildPrivateCard_(isAdmin, userRec, viewMode, noteText) {
     }
   }];
 
-  if (mode === "INSTALL") {
-    widgets.push({
-      decoratedText: {
-        topLabel: "Bước 1 — Cài Extension (1 lần duy nhất)",
-        text: extUrl
-          ? "Bấm nút '1. Cài Extension' bên dưới để thêm vào trình duyệt."
-          : "Giải nén gói Extension từ Admin → Chrome/Edge mở chrome://extensions → bật Developer mode → Load unpacked chọn thư mục chrome-extension."
-      }
-    });
-    widgets.push({
-      decoratedText: {
-        topLabel: "Bước 2 — Kết nối không cần Key",
-        text: magicUrl
-          ? "Cài xong bấm nút '2. Tự kết nối 1-Click' bên dưới — Extension tự nhận Email của bạn ngay lập tức."
-          : ("Mở icon Extension → chỉ cần nhập email " + userEmail + " → bấm Kết nối (không cần Key).")
-      }
-    });
-
-    var installBtns = [];
-    if (extUrl) {
-      installBtns.push({ text: "1. Cài Extension", onClick: { openLink: { url: extUrl } } });
-    }
-    if (magicUrl) {
-      installBtns.push({ text: "2. Tự kết nối 1-Click", onClick: { openLink: { url: magicUrl } } });
-    }
-    if (installBtns.length > 0) {
-      widgets.push({ buttonList: { buttons: installBtns } });
-    }
-  } else if (mode === "PING") {
+  if (mode === "PING") {
     widgets.push({ decoratedText: { topLabel: "Kết quả Ping", text: "PONG! " + endpoint + " | " + runningText } });
-    widgets.push({ decoratedText: { topLabel: "Trình duyệt của bạn", text: browserStatusText } });
+    widgets.push({ decoratedText: { topLabel: "Trạng thái kết nối của bạn", text: myConnText } });
     widgets.push({ decoratedText: { topLabel: "Đồng bộ gần nhất", text: timeText } });
   } else if (mode === "USERS" && isAdmin) {
     var users = getTrackedUsers_();
     var keys = Object.keys(users);
     var maxUsers = getMaxUsers_();
-    var activeNow = countActiveBrowserUsers_(users);
+    var activeCount = 0;
+
+    var rows = [];
+    for (var i = 0; i < keys.length; i++) {
+      var u = users[keys[i]];
+      var live = getLiveClientForUser_(u.username || emailToUsername_(u.email), activeData, report);
+      if (live) activeCount++;
+      rows.push({ u: u, live: live });
+    }
+    // Dua nguoi dang ket noi thuc te len dau danh sach
+    rows.sort(function(a, b) {
+      var la = a.live ? 1 : 0;
+      var lb = b.live ? 1 : 0;
+      if (la !== lb) return lb - la;
+      return String(a.u.email).localeCompare(String(b.u.email));
+    });
+
+    var spaceName = getPrimarySpaceName_();
+    var topSummary = spaceName
+      ? ("Xác thực HTTP 407 • Đã gắn Space")
+      : ("Xác thực HTTP 407 • Gõ 'bind' trong Space để tự thu hồi khi rời nhóm");
 
     widgets.push({
       decoratedText: {
-        topLabel: "Tổng quan đồng nghiệp",
-        text: "Đang chạy Extension: " + activeNow + " | Đã kích hoạt: " + keys.length + "/" + maxUsers
+        topLabel: topSummary,
+        text: "Đang chạy thực tế: " + activeCount + " máy | Đã cấp slot: " + keys.length + "/" + maxUsers
       }
     });
 
@@ -713,27 +892,50 @@ function buildPrivateCard_(isAdmin, userRec, viewMode, noteText) {
       }
     });
 
-    if (keys.length === 0) {
-      widgets.push({ textParagraph: { text: "<i>Chưa có đồng nghiệp nào truy cập.</i>" } });
+    if (rows.length === 0) {
+      widgets.push({ textParagraph: { text: "<i>Chưa có đồng nghiệp nào lấy tài khoản Proxy.</i>" } });
     } else {
-      for (var i = 0; i < keys.length; i++) {
-        var u = users[keys[i]];
-        var online = isUserExtOnline_(u);
-        var stateTag = (online && u.extRunning)
-          ? "🟢 ĐANG DÙNG"
-          : (online ? "⚪ Đã tắt" : (hasEverConnectedExt_(u) ? (u.browserDesired ? "🟡 Đã /run (Offline)" : "⚫ Offline") : "🟠 Chưa cài Ext"));
-        var bName = u.browserName ? (" [" + u.browserName + "]") : "";
-        var seenText = u.lastHeartbeat ? ("Ext: " + u.lastHeartbeat) : ("Chat: " + u.lastSeen);
+      for (var r = 0; r < rows.length; r++) {
+        var usr = rows[r].u;
+        var lv = rows[r].live;
+        var unameRow = usr.username || emailToUsername_(usr.email);
+        var stateTxt = lv
+          ? ("🟢 ĐANG DÙNG (" + lv.conns + " luồng • " + (lv.clientIp || "LAN") + ")")
+          : ("⚪ Chưa chạy • Gọi bot: " + (usr.lastSeen || "--"));
         widgets.push({
           decoratedText: {
-            topLabel: (i + 1) + ". " + u.email + bName,
-            text: stateTag + " | " + seenText,
+            topLabel: (r + 1) + ". " + usr.email + " (User: " + unameRow + ")",
+            text: stateTxt,
             button: {
-              text: "Xóa",
+              text: "Khóa",
               onClick: {
                 action: {
                   function: "onKickUser",
-                  parameters: [{ key: "targetEmail", value: u.email }]
+                  parameters: [{ key: "targetEmail", value: usr.email }]
+                }
+              }
+            }
+          }
+        });
+      }
+    }
+
+    var blocked = getBlockedUsers_();
+    var bKeys = Object.keys(blocked);
+    if (bKeys.length > 0) {
+      widgets.push({ textParagraph: { text: "<b>Đã khóa (" + bKeys.length + ") — trả lỗi 407 ngay lập tức:</b>" } });
+      for (var j = 0; j < bKeys.length; j++) {
+        var bEmail = bKeys[j];
+        widgets.push({
+          decoratedText: {
+            topLabel: "🔒 " + bEmail,
+            text: "Đã ngắt từ " + blocked[bEmail],
+            button: {
+              text: "Mở khóa",
+              onClick: {
+                action: {
+                  function: "onUnblockUser",
+                  parameters: [{ key: "targetEmail", value: bEmail }]
                 }
               }
             }
@@ -742,74 +944,56 @@ function buildPrivateCard_(isAdmin, userRec, viewMode, noteText) {
       }
     }
   } else {
-    widgets.push({ decoratedText: { topLabel: "Địa chỉ Proxy (IP:Port)", text: endpoint } });
+    widgets.push({ decoratedText: { topLabel: "Địa chỉ Proxy (HTTP)", text: endpoint } });
     widgets.push({
       decoratedText: {
         topLabel: "Server điện thoại",
         text: ((report && report.ssid) ? report.ssid : "Wi-Fi") + " | " + runningText + (isAdmin ? (" (Lệnh: " + desired + ")") : "")
       }
     });
-    widgets.push({ decoratedText: { topLabel: "Trình duyệt của bạn", text: browserStatusText } });
-    widgets.push({ decoratedText: { topLabel: "Cập nhật lần cuối", text: timeText } });
-
-    if (!everConnected) {
-      widgets.push({
-        textParagraph: {
-          text: "<b>💡 Gợi ý:</b> Bạn chưa kết nối Extension. Cài Extension rồi bấm <b>Tự kết nối 1-Click</b> (không cần nhập Key)."
+    widgets.push({
+      decoratedText: {
+        topLabel: "Username & Password riêng (nhập vào Proxy Switcher)",
+        text: "User: " + uname + "   |   Pass: " + upass,
+        button: {
+          text: "Đổi Pass",
+          onClick: { action: { function: "onResetMyPass" } }
         }
-      });
-      var quickSetupBtns = [];
-      if (extUrl) {
-        quickSetupBtns.push({ text: "Cài Extension", onClick: { openLink: { url: extUrl } } });
-      } else {
-        quickSetupBtns.push({
-          text: "Cách cài Extension",
-          onClick: { action: { function: "onRefreshPanel", parameters: [{ key: "mode", value: "INSTALL" }] } }
-        });
       }
-      if (magicUrl) {
-        quickSetupBtns.push({ text: "Tự kết nối 1-Click", onClick: { openLink: { url: magicUrl } } });
-      }
-      if (quickSetupBtns.length > 0) {
-        widgets.push({ buttonList: { buttons: quickSetupBtns } });
-      }
-    }
+    });
+    widgets.push({ decoratedText: { topLabel: "Kết nối của bạn", text: myConnText } });
+    widgets.push({ decoratedText: { topLabel: "Cập nhật lần cuối", text: timeText } });
   }
 
   if (noteText) widgets.push({ textParagraph: { text: "<i>" + noteText + "</i>" } });
 
-  widgets.push({
-    buttonList: {
-      buttons: [
-        {
-          text: bDesired ? "Tắt trình duyệt (/stop)" : "Bật trình duyệt (/run)",
-          onClick: {
-            action: {
-              function: "onToggleMyBrowser",
-              parameters: [{ key: "cmd", value: bDesired ? "STOP" : "RUN" }, { key: "mode", value: mode }]
-            }
-          }
-        },
-        {
-          text: "Làm mới",
-          onClick: {
-            action: {
-              function: "onRefreshPanel",
-              parameters: [{ key: "mode", value: mode }]
-            }
-          }
-        },
-        {
-          text: "Đóng & Xóa",
-          onClick: { action: { function: "onDismissPrivate" } }
+  var footerBtns = [
+    {
+      text: "Làm mới",
+      onClick: {
+        action: {
+          function: "onRefreshPanel",
+          parameters: [{ key: "mode", value: mode }]
         }
-      ]
+      }
+    },
+    {
+      text: "Đóng & Xóa",
+      onClick: { action: { function: "onDismissPrivate" } }
     }
-  });
+  ];
+  if (CONFIG_.PROXY_SWITCHER_URL && mode === "STATUS") {
+    footerBtns.unshift({
+      text: "Proxy Switcher (Store)",
+      onClick: { openLink: { url: CONFIG_.PROXY_SWITCHER_URL } }
+    });
+  }
+
+  widgets.push({ buttonList: { buttons: footerBtns } });
 
   var sub = CONFIG_.CLEAN_ALL_IN_5S
     ? ("Tự xóa sau " + Math.round(CONFIG_.AUTO_DELETE_MS / 1000) + "s")
-    : ("Tự dọn sau " + CONFIG_.PANEL_EXPIRE_SEC + "s nếu quên đóng");
+    : ("Riêng tư • Tự dọn sau " + CONFIG_.PANEL_EXPIRE_SEC + "s nếu quên đóng");
 
   return {
     cardsV2: [{
@@ -831,7 +1015,11 @@ function handleCommand_(event, rawCmd, isUpdate, allowMessageSender, autoDeleteQ
   var spaceName = (space && space.name) ? String(space.name) : "";
   var isDm = isDmSpace_(event);
   var userKey = spaceName + "|" + (actor.email || actor.name || "anon");
-  var auth = authorizeAndTrack_(actor.email);
+  var auth = authorizeAndTrack_(actor);
+
+  if (auth.allowed && auth.isAdmin) {
+    maybeBindPrimarySpace_(event, true);
+  }
 
   if (!auth.allowed) {
     if (!isUpdate && sendCleanMessage_(spaceName, userKey, { text: auth.error }, actor.name, isDm, true)) {
@@ -847,35 +1035,14 @@ function handleCommand_(event, rawCmd, isUpdate, allowMessageSender, autoDeleteQ
   var viewMode = "STATUS";
   var note = "";
   var userRec = auth.userRecord;
-  var forceOpenInstallCard = false;
 
-  if (cmd === "INSTALL") {
-    viewMode = "INSTALL";
-  } else if (cmd === "ON" || cmd === "OFF") {
+  if (cmd === "ON" || cmd === "OFF") {
     if (!auth.isAdmin) {
-      note = "Từ chối: chỉ Admin mới bật/tắt Proxy trên điện thoại (/start, /off). Bạn hãy dùng */run* hoặc */stop* cho trình duyệt của mình.";
+      note = "Từ chối: chỉ Admin mới bật/tắt Proxy trên điện thoại (/start, /off). Bạn bật/tắt trên trình duyệt bằng icon Proxy Switcher.";
     } else {
       setDesiredState_(cmd);
       var cmdLabel = (cmd === "ON") ? "/start (Bật Server điện thoại)" : "/off (Tắt Server điện thoại)";
-      note = "Đã gửi lệnh *" + cmdLabel + "* (áp dụng sau ~4 giây).";
-    }
-  } else if (cmd === "RUN" || cmd === "STOP") {
-    var wantRun = (cmd === "RUN");
-    userRec = setUserBrowserDesired_(actor.email, auth.isAdmin, wantRun) || userRec;
-    var rpt = getDeviceReport_();
-    if (wantRun) {
-      if (!hasEverConnectedExt_(userRec)) {
-        viewMode = "INSTALL";
-        forceOpenInstallCard = true;
-        note = "Đã kích hoạt tài khoản và ghi nhận lệnh /run! Hãy cài Extension và bấm 'Tự kết nối 1-Click' bên trên (không cần nhập Key).";
-      } else {
-        var srvWarn = (rpt && rpt.running && rpt.ip)
-          ? ("Proxy hiện tại: `" + rpt.ip + ":" + rpt.port + "`.")
-          : "Lưu ý: Proxy trên điện thoại hiện chưa bật, Extension sẽ tự chạy ngay khi Admin bật.";
-        note = "Đã gửi lệnh */run* — Extension trình duyệt của bạn sẽ tự BẬT Proxy sau ~5 giây.\n" + srvWarn;
-      }
-    } else {
-      note = "Đã gửi lệnh */stop* — Extension trình duyệt của bạn sẽ tự TẮT Proxy sau ~5 giây.";
+      note = "Đã gửi lệnh *" + cmdLabel + "* (điện thoại áp dụng sau ~4 giây).";
     }
   } else if (cmd === "USERS" || cmd === "USER") {
     if (!auth.isAdmin) note = "Từ chối: chỉ Admin mới xem được danh sách /user.";
@@ -889,7 +1056,7 @@ function handleCommand_(event, rawCmd, isUpdate, allowMessageSender, autoDeleteQ
     return wrapUpdate_(buildPrivateCard_(auth.isAdmin, userRec, viewMode, note));
   }
 
-  if (autoDeleteQuick && viewMode !== "USERS" && viewMode !== "INSTALL" && !forceOpenInstallCard) {
+  if (autoDeleteQuick && viewMode !== "USERS") {
     var quickMsg = buildQuickReplyText_(cmd, auth.isAdmin, userRec, note);
     if (sendCleanMessage_(spaceName, userKey, quickMsg, actor.name, isDm, true)) {
       return wrapSilentAck_("Đã tự dọn tin nhắn.");
@@ -898,7 +1065,7 @@ function handleCommand_(event, rawCmd, isUpdate, allowMessageSender, autoDeleteQ
 
   var card = buildPrivateCard_(auth.isAdmin, userRec, viewMode, note);
   if (sendCleanMessage_(spaceName, userKey, card, actor.name, isDm, false)) {
-    return wrapSilentAck_(forceOpenInstallCard ? "Hãy cài Extension để chạy /run." : "Đã mở bảng Proxy.");
+    return wrapSilentAck_("Đã mở bảng Proxy.");
   }
   return wrapCreate_(card, actor.name, isDm);
 }
@@ -906,6 +1073,13 @@ function handleCommand_(event, rawCmd, isUpdate, allowMessageSender, autoDeleteQ
 // ===== SU KIEN GOOGLE CHAT =====
 
 function onAddedToSpace(event) {
+  var actor = extractActor_(event, false);
+  if (actor.email === CONFIG_.ADMIN_EMAIL.toLowerCase()) {
+    var space = extractSpace_(event);
+    if (space && space.name && !isDmSpace_(event)) {
+      setPrimarySpaceName_(space.name);
+    }
+  }
   return wrapCreate_(buildLauncherCard_(), "", true);
 }
 
@@ -913,15 +1087,13 @@ function onAppCommand(event) {
   try {
     var meta = event && event.chat && event.chat.appCommandPayload && event.chat.appCommandPayload.appCommandMetadata;
     var id = meta ? Number(meta.appCommandId) : 1;
-    // Command ID: 1=/status, 2=/ping, 3=/start, 4=/off, 5=/user, 6=/run, 7=/stop
+    // Command ID: 1=/status, 2=/ping, 3=/start, 4=/off, 5=/user
     var map = {
       1: "STATUS",
       2: "PING",
       3: "START",
       4: "OFF",
-      5: "USERS",
-      6: "RUN",
-      7: "STOP"
+      5: "USERS"
     };
     return handleCommand_(event, map[id] || "STATUS", false, false, true);
   } catch (err) {
@@ -936,19 +1108,46 @@ function onMessage(event) {
     var spaceName = (space && space.name) ? String(space.name) : "";
     var isDm = isDmSpace_(event);
     var text = extractMessageText_(event);
+    var isAdmin = (actor.email === CONFIG_.ADMIN_EMAIL.toLowerCase());
+
+    if (isAdmin && !isDm && spaceName) {
+      maybeBindPrimarySpace_(event, true);
+    }
+
+    if (text === "bind" || text === "/bind") {
+      if (!isAdmin) {
+        if (sendCleanMessage_(spaceName, actor.email, { text: "Chỉ Admin mới liên kết được Space." }, actor.name, isDm, true)) {
+          return wrapSilentAck_("Đã tự dọn tin nhắn.");
+        }
+        return wrapCreate_({ text: "Chỉ Admin mới liên kết được Space." }, actor.name, isDm);
+      }
+      if (isDm || !spaceName) {
+        return wrapCreate_({ text: "Hãy gõ lệnh bind bên trong Space nhóm (không phải chat 1-1)." }, actor.name, isDm);
+      }
+      setPrimarySpaceName_(spaceName);
+      var sp = fetchSpaceMembers_(true);
+      var bindTxt = sp.ok
+        ? ("Đã liên kết Space `" + spaceName + "` (" + sp.members.length + " thành viên). Ai rời khỏi Space sẽ tự động bị ngắt Proxy (407).")
+        : ("Đã lưu Space `" + spaceName + "`, nhưng chưa đọc được danh sách thành viên (" + sp.error + ").");
+      if (sendCleanMessage_(spaceName, actor.email, { text: bindTxt }, actor.name, isDm, true)) {
+        return wrapSilentAck_("Đã liên kết Space.");
+      }
+      return wrapCreate_({ text: bindTxt }, actor.name, isDm);
+    }
 
     if (text === "panel" || text === "/panel") {
-      if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
+      if (!isAdmin) {
         if (sendCleanMessage_(spaceName, actor.email, { text: "Chỉ Admin mới tạo được thẻ ghim." }, actor.name, isDm, true)) {
           return wrapSilentAck_("Đã tự dọn tin nhắn.");
         }
         return wrapCreate_({ text: "Chỉ Admin mới tạo được thẻ ghim." }, actor.name, isDm);
       }
+      if (!isDm && spaceName) setPrimarySpaceName_(spaceName);
       return wrapCreate_(buildLauncherCard_(), "", true);
     }
 
     if (text === "clean" || text === "/clean") {
-      if (actor.email === CONFIG_.ADMIN_EMAIL.toLowerCase()) {
+      if (isAdmin) {
         var n = cleanAllTrackedNow_();
         if (sendCleanMessage_(spaceName, actor.email, { text: "Đã dọn sạch " + n + " thẻ bot cũ." }, actor.name, isDm, true)) {
           return wrapSilentAck_("Đã dọn sạch " + n + " thẻ cũ.");
@@ -958,7 +1157,7 @@ function onMessage(event) {
     }
 
     if (text.indexOf("limit ") === 0 || text.indexOf("/limit ") === 0) {
-      if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
+      if (!isAdmin) {
         if (sendCleanMessage_(spaceName, actor.email, { text: "Chỉ Admin mới đổi được giới hạn người dùng." }, actor.name, isDm, true)) {
           return wrapSilentAck_("Đã tự dọn tin nhắn.");
         }
@@ -975,9 +1174,6 @@ function onMessage(event) {
 
     var cmd = "STATUS";
     if (text === "ping" || text === "/ping") cmd = "PING";
-    else if (text === "install" || text === "/install" || text === "ext" || text === "extension") cmd = "INSTALL";
-    else if (text === "run" || text === "/run") cmd = "RUN";
-    else if (text === "stop" || text === "/stop") cmd = "STOP";
     else if (text === "start" || text === "/start" || text === "on" || text === "/on" || text === "bật" || text === "bat") cmd = "START";
     else if (text === "off" || text === "/off" || text === "tắt" || text === "tat") cmd = "OFF";
     else if (text === "user" || text === "/user" || text === "users" || text === "/users") cmd = "USERS";
@@ -992,22 +1188,48 @@ function onOpenPrivatePanel(event) {
   return handleCommand_(event, "STATUS", false, false, false);
 }
 
-function onOpenInstallGuide(event) {
-  return handleCommand_(event, "INSTALL", false, false, false);
-}
-
 function onDropdownChange(event) {
   return handleCommand_(event, extractDropdownValue_(event), true, false, false);
-}
-
-function onToggleMyBrowser(event) {
-  var cmd = extractParam_(event, "cmd") || "RUN";
-  return handleCommand_(event, cmd, true, false, false);
 }
 
 function onRefreshPanel(event) {
   var mode = extractParam_(event, "mode") || "STATUS";
   return handleCommand_(event, mode, true, false, false);
+}
+
+function onResetMyPass(event) {
+  try {
+    var actor = extractActor_(event, false);
+    var auth = authorizeAndTrack_(actor);
+    if (!auth.allowed) {
+      return wrapUpdate_({ cardsV2: [{ cardId: "proxy_denied", card: { sections: [{ widgets: [{ textParagraph: { text: auth.error } }] }] } }] });
+    }
+    var newPass = generateProxyPass_();
+    var lock = LockService.getScriptLock();
+    lock.tryLock(3000);
+    var updatedRec = auth.userRecord;
+    try {
+      if (auth.isAdmin) {
+        var adm = getAdminProxyCred_();
+        adm.password = newPass;
+        saveAdminProxyCred_(adm);
+        updatedRec = adm;
+      } else {
+        var users = getTrackedUsers_();
+        if (users[actor.email]) {
+          users[actor.email].password = newPass;
+          saveTrackedUsers_(users);
+          updatedRec = users[actor.email];
+        }
+      }
+    } finally {
+      lock.releaseLock();
+    }
+    extendPanelExpiry_(extractClickedMessageName_(event));
+    return wrapUpdate_(buildPrivateCard_(auth.isAdmin, updatedRec, "STATUS", "Đã đổi mật khẩu mới: " + newPass + " (điện thoại cắt phiên cũ sau ~4 giây)."));
+  } catch (err) {
+    return wrapUpdate_(buildPrivateCard_(false, null, "STATUS", "Lỗi đổi mật khẩu: " + String(err)));
+  }
 }
 
 function onChangeLimit(event) {
@@ -1019,9 +1241,9 @@ function onChangeLimit(event) {
     var delta = Number(extractParam_(event, "delta") || 0);
     var nextLimit = setMaxUsers_(getMaxUsers_() + delta);
     extendPanelExpiry_(extractClickedMessageName_(event));
-    return wrapUpdate_(buildPrivateCard_(true, getAdminExtState_(), "USERS", "Đã đổi giới hạn thành " + nextLimit + " đồng nghiệp."));
+    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Đã đổi giới hạn thành " + nextLimit + " đồng nghiệp."));
   } catch (err) {
-    return wrapUpdate_(buildPrivateCard_(true, getAdminExtState_(), "USERS", "Lỗi đổi giới hạn: " + String(err)));
+    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Lỗi đổi giới hạn: " + String(err)));
   }
 }
 
@@ -1029,7 +1251,7 @@ function onKickUser(event) {
   try {
     var actor = extractActor_(event, false);
     if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
-      return wrapUpdate_(buildPrivateCard_(false, null, "STATUS", "Chỉ Admin mới có quyền xóa slot."));
+      return wrapUpdate_(buildPrivateCard_(false, null, "STATUS", "Chỉ Admin mới có quyền khóa."));
     }
     var target = extractParam_(event, "targetEmail").trim().toLowerCase();
     var lock = LockService.getScriptLock();
@@ -1038,13 +1260,39 @@ function onKickUser(event) {
       var users = getTrackedUsers_();
       delete users[target];
       saveTrackedUsers_(users);
+      var blocked = getBlockedUsers_();
+      blocked[target] = nowVn_();
+      saveBlockedUsers_(blocked);
     } finally {
       lock.releaseLock();
     }
     extendPanelExpiry_(extractClickedMessageName_(event));
-    return wrapUpdate_(buildPrivateCard_(true, getAdminExtState_(), "USERS", "Đã xóa slot của " + target + " (Extension của họ sẽ tự ngắt Proxy)."));
+    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Đã khóa " + target + " — điện thoại tự ngắt mọi kết nối & chặn 407 sau ~4 giây."));
   } catch (err) {
-    return wrapUpdate_(buildPrivateCard_(true, getAdminExtState_(), "USERS", "Lỗi xóa slot: " + String(err)));
+    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Lỗi khóa: " + String(err)));
+  }
+}
+
+function onUnblockUser(event) {
+  try {
+    var actor = extractActor_(event, false);
+    if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
+      return wrapUpdate_(buildPrivateCard_(false, null, "STATUS", "Chỉ Admin mới có quyền mở khóa."));
+    }
+    var target = extractParam_(event, "targetEmail").trim().toLowerCase();
+    var lock = LockService.getScriptLock();
+    lock.tryLock(3000);
+    try {
+      var blocked = getBlockedUsers_();
+      delete blocked[target];
+      saveBlockedUsers_(blocked);
+    } finally {
+      lock.releaseLock();
+    }
+    extendPanelExpiry_(extractClickedMessageName_(event));
+    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Đã mở khóa cho " + target + " (họ gõ /status để nhận mật khẩu mới)."));
+  } catch (err) {
+    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Lỗi mở khóa: " + String(err)));
   }
 }
 
@@ -1060,181 +1308,17 @@ function onDismissPrivate(event) {
   });
 }
 
-// ===== TRANG TU DONG KET NOI 1-CLICK (KHONG CAN KEY) =====
-
-function escHtml_(s) {
-  return String(s || "").replace(/[&<>"']/g, function(c) {
-    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c];
-  });
-}
-
-function buildMagicSetupHtml_(email) {
-  var cleanEmail = String(email || "").trim().toLowerCase();
-  var extUrl = getExtInstallUrl_();
-  var webUrl = getWebAppUrl_();
-
-  var installBlock = extUrl
-    ? ('<a class="btn" href="' + escHtml_(extUrl) + '" target="_blank" rel="noopener">Mở trang Cài Extension</a>')
-    : '<div class="hint">Chưa gắn link cài tự động (EXT_INSTALL_URL). Hãy giải nén file Extension do Admin gửi → mở <b>chrome://extensions</b> → bật Developer mode → <b>Load unpacked</b>.</div>';
-
-  var html = '<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8">' +
-    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>Foxconn Proxy Bridge — Kết nối 1-Click</title>' +
-    '<style>' +
-    'body{font-family:Segoe UI,Arial,sans-serif;background:#0f172a;color:#f8fafc;margin:0;padding:28px 16px;}' +
-    '.box{max-width:520px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:22px;}' +
-    'h2{margin:0 0 10px;color:#38bdf8;font-size:20px;}' +
-    '.hint{font-size:13px;color:#cbd5e1;line-height:1.5;margin:10px 0;}' +
-    '.btn{display:inline-block;background:#0284c7;color:#fff;text-decoration:none;padding:10px 16px;border-radius:8px;font-weight:700;font-size:13px;margin:10px 0;}' +
-    '.kv{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px;margin-top:14px;font-size:13px;word-break:break-all;}' +
-    '.kv div{margin:6px 0;} .lbl{color:#94a3b8;} code{color:#38bdf8;font-weight:700;}' +
-    '.note{margin-top:14px;font-size:12px;color:#94a3b8;}' +
-    '</style></head><body><div class="box">' +
-    '<h2>Foxconn Proxy Bridge — Kết nối Extension (Không cần Key)</h2>' +
-    '<div class="hint">Nếu bạn <b>đã cài Extension</b>, thanh thông báo tự động kết nối sẽ xuất hiện ở đầu trang này sau 1–2 giây.</div>' +
-    '<div class="hint">Nếu bạn <b>chưa cài Extension</b>, hãy cài theo bước dưới rồi bấm <b>F5 (Tải lại trang này)</b> để tự nhận cấu hình:</div>' +
-    installBlock +
-    '<div class="kv">' +
-    '<div><span class="lbl">Email đã kích hoạt trong Space:</span> <code>' + escHtml_(cleanEmail) + '</code></div>' +
-    (webUrl ? ('<div><span class="lbl">Web App URL:</span> <code>' + escHtml_(webUrl) + '</code></div>') : '') +
-    '</div>' +
-    '<div class="note">Sau khi kết nối xong, bạn chỉ cần gõ <b>/run</b> hoặc <b>/stop</b> trong Google Chat hoặc gạt nút trên icon Extension.</div>' +
-    '</div></body></html>';
-
-  return HtmlService.createHtmlOutput(html)
-    .setTitle("Foxconn Proxy Bridge — Tự kết nối 1-Click")
-    .addMetaTag("viewport", "width=device-width, initial-scale=1");
-}
-
-// ===== API DONG BO EXTENSION TRINH DUYET (KHONG CAN KEY) =====
-
-function handleExtensionApi_(params) {
-  var action = String(params.action || "").trim().toLowerCase();
-  var email = String(params.email || "").trim().toLowerCase();
-  var browserName = String(params.browser || "").trim().slice(0, 24);
-  var extRunningParam = params.extRunning;
-  var enabledParam = params.enabled;
-
-  if (!email) {
-    return { ok: false, error: "Vui lòng nhập email @fih-foxconn.com (hoặc bấm Tự kết nối 1-Click trên Google Chat)." };
-  }
-
-  var isAdmin = (email === CONFIG_.ADMIN_EMAIL.toLowerCase());
-  if (!isAdmin && !isValidCompanyEmail_(email)) {
-    return { ok: false, revoked: true, error: "Chỉ chấp nhận email có đuôi " + CONFIG_.ALLOWED_DOMAIN + "." };
-  }
-
-  var lock = LockService.getScriptLock();
-  lock.tryLock(3000);
-  try {
-    var rec = null;
-    var users = null;
-
-    if (isAdmin) {
-      rec = getAdminExtState_();
-    } else {
-      users = getTrackedUsers_();
-      rec = users[email];
-      if (!rec) {
-        if (CONFIG_.REQUIRE_SPACE_ACTIVATION) {
-          return {
-            ok: false,
-            revoked: true,
-            error: "Email chưa kích hoạt trong Google Chat Space (hoặc đã bị Admin xóa slot). Hãy vào Space gõ /status hoặc /run 1 lần rồi thử lại."
-          };
-        }
-        var maxUsers = getMaxUsers_();
-        if (Object.keys(users).length >= maxUsers) {
-          return {
-            ok: false,
-            revoked: true,
-            error: "Đã đủ giới hạn " + maxUsers + "/" + maxUsers + " người dùng. Liên hệ " + CONFIG_.ADMIN_EMAIL + "."
-          };
-        }
-        var nowInit = nowVn_();
-        rec = {
-          email: email,
-          firstSeen: nowInit,
-          lastSeen: nowInit,
-          hits: 1,
-          browserDesired: false,
-          extRunning: false,
-          stateVersion: 1,
-          lastHeartbeat: "",
-          lastHeartbeatMs: 0,
-          browserName: ""
-        };
-        users[email] = rec;
-      }
-    }
-
-    var nowStr = nowVn_();
-    var nowMs = Date.now();
-    rec.lastHeartbeat = nowStr;
-    rec.lastHeartbeatMs = nowMs;
-    if (browserName) rec.browserName = browserName;
-
-    if (action === "ext_set") {
-      var nextVal = (enabledParam === "1" || enabledParam === "true" || enabledParam === true);
-      rec.browserDesired = nextVal;
-      rec.extRunning = nextVal;
-      rec.stateVersion = (Number(rec.stateVersion) || 1) + 1;
-    } else if (extRunningParam !== undefined && extRunningParam !== "") {
-      rec.extRunning = (extRunningParam === "1" || extRunningParam === "true" || extRunningParam === true);
-    }
-
-    if (isAdmin) {
-      saveAdminExtState_(rec);
-    } else {
-      users[email] = rec;
-      saveTrackedUsers_(users);
-    }
-
-    var report = getDeviceReport_();
-    var resp = {
-      ok: true,
-      role: isAdmin ? "ADMIN" : "USER",
-      email: email,
-      browserDesired: Boolean(rec.browserDesired),
-      stateVersion: Number(rec.stateVersion) || 1,
-      serverDesired: getDesiredState_(),
-      report: report,
-      maxUsers: getMaxUsers_(),
-      serverTime: nowStr
-    };
-
-    if (isAdmin) {
-      var allU = getTrackedUsers_();
-      resp.activeUsers = countActiveBrowserUsers_(allU);
-      resp.slotCount = Object.keys(allU).length;
-    }
-    return resp;
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-// ===== ENDPOINT WEB APP (PHUC VU APP ANDROID + EXTENSION + MAGIC SETUP) =====
+// ===== ENDPOINT WEB APP (CHI DONG BO VOI APP ANDROID PROXY SERVER) =====
 
 function doGet(e) {
   var params = (e && e.parameter) ? e.parameter : {};
   var action = String(params.action || "").trim().toLowerCase();
 
-  if (action === "ext_setup") {
-    return buildMagicSetupHtml_(params.email || "");
-  }
-
-  if (action === "ext_sync" || action === "ext_set") {
-    return ContentService
-      .createTextOutput(JSON.stringify(handleExtensionApi_(params)))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
   if (params.setDesired === "ON" || params.setDesired === "OFF") {
     setDesiredState_(params.setDesired);
   }
   var report = getDeviceReport_();
-  if (action === "sync" || action === "report" || params.ip) {
+  if (action === "sync" || action === "report" || params.ip !== undefined) {
     report = setDeviceReport_({
       ip: params.ip || "",
       port: params.port || 8080,
@@ -1242,24 +1326,44 @@ function doGet(e) {
       running: params.running
     });
   }
+  if (params.clients !== undefined) {
+    parseAndSaveActiveClients_(params.clients);
+  }
+
+  var creds = buildAllowedCredentialsForPhone_();
   return ContentService
-    .createTextOutput(JSON.stringify({ ok: true, desiredState: getDesiredState_(), report: report }))
+    .createTextOutput(JSON.stringify({
+      ok: true,
+      desiredState: getDesiredState_(),
+      requireAuth: Boolean(CONFIG_.REQUIRE_PROXY_AUTH),
+      maxUsers: getMaxUsers_(),
+      credentials: creds,
+      report: report
+    }))
     .setMimeType(ContentService.MimeType.JSON);
 }
 
 function doPost(e) {
   try {
     var body = (e && e.postData && e.postData.contents) ? JSON.parse(e.postData.contents) : {};
-    var action = String(body.action || "").trim().toLowerCase();
-    if (action === "ext_sync" || action === "ext_set") {
-      return ContentService
-        .createTextOutput(JSON.stringify(handleExtensionApi_(body)))
-        .setMimeType(ContentService.MimeType.JSON);
+    if (body.desiredState === "ON" || body.desiredState === "OFF") {
+      setDesiredState_(body.desiredState);
     }
-    if (body.desiredState === "ON" || body.desiredState === "OFF") setDesiredState_(body.desiredState);
-    if (body.type === "report" || body.ip) setDeviceReport_(body);
+    if (body.type === "report" || body.ip !== undefined) {
+      setDeviceReport_(body);
+    }
+    if (body.clients !== undefined) {
+      parseAndSaveActiveClients_(body.clients);
+    }
     return ContentService
-      .createTextOutput(JSON.stringify({ ok: true, desiredState: getDesiredState_(), report: getDeviceReport_() }))
+      .createTextOutput(JSON.stringify({
+        ok: true,
+        desiredState: getDesiredState_(),
+        requireAuth: Boolean(CONFIG_.REQUIRE_PROXY_AUTH),
+        maxUsers: getMaxUsers_(),
+        credentials: buildAllowedCredentialsForPhone_(),
+        report: getDeviceReport_()
+      }))
       .setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService
@@ -1268,11 +1372,17 @@ function doPost(e) {
   }
 }
 
-// ===== 2 HAM CHAY 1 LAN DE KIEM TRA & BAT AUTO-CLEAN =====
+// ===== 3 HAM KIEM TRA & KICH HOAT TRONG APPS SCRIPT =====
 
 function testServiceAccount() {
   var token = getChatBotToken_();
   Logger.log(token ? ("TOKEN OK (do dai " + token.length + ")") : "LOI: Chua co SA_JSON hoac key sai");
+}
+
+function testSpaceMembers() {
+  var info = fetchSpaceMembers_(true);
+  Logger.log("SPACE: " + info.spaceName + " | OK=" + info.ok + " | Count=" + info.members.length + (info.error ? (" | ERR=" + info.error) : ""));
+  Logger.log(JSON.stringify(info.members));
 }
 
 function setupAutoCleanTrigger() {

@@ -29,12 +29,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var edtUrl: EditText
     private lateinit var edtPort: EditText
     private lateinit var edtPrefix: EditText
+    private lateinit var chkRequireAuth: CheckBox
     private lateinit var chkOnlyMatchPrefix: CheckBox
     private lateinit var chkAutoStartOnMatch: CheckBox
     private lateinit var chkAutoPoll: CheckBox
     private lateinit var chkAutoStart: CheckBox
     private lateinit var txtStatus: TextView
     private lateinit var txtSync: TextView
+    private lateinit var txtClients: TextView
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val statusRefresher = object : Runnable {
@@ -57,7 +59,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "ProxyChatBridge v1.1 (Tự nhận diện 10.23x)"
+            text = "ProxyChatBridge v1.2 (Auth 407 + 10.23x)"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
             setPadding(0, 0, 0, 16)
@@ -66,14 +68,21 @@ class MainActivity : AppCompatActivity() {
         txtStatus = TextView(this).apply {
             textSize = 16f
             setTypeface(null, Typeface.BOLD)
-            setPadding(24, 24, 24, 16)
+            setPadding(24, 24, 24, 12)
             setBackgroundColor(Color.parseColor("#EEF3FD"))
         }
 
         txtSync = TextView(this).apply {
             textSize = 13f
-            setPadding(24, 8, 24, 24)
+            setPadding(24, 4, 24, 12)
             setBackgroundColor(Color.parseColor("#EEF3FD"))
+        }
+
+        txtClients = TextView(this).apply {
+            textSize = 12.5f
+            setPadding(24, 8, 24, 20)
+            setBackgroundColor(Color.parseColor("#E8F5E9"))
+            setTextColor(Color.parseColor("#1B5E20"))
         }
 
         val lblUrl = TextView(this).apply {
@@ -106,6 +115,11 @@ class MainActivity : AppCompatActivity() {
             setText(savedPrefix)
         }
 
+        chkRequireAuth = CheckBox(this).apply {
+            text = "Bắt buộc xác thực User/Pass (HTTP 407) đồng bộ từ Google Chat"
+            isChecked = prefs.getBoolean(ProxyBridgeService.KEY_REQUIRE_AUTH, true)
+        }
+
         chkOnlyMatchPrefix = CheckBox(this).apply {
             text = "Chỉ chạy & đẩy IP khi vào đúng dải mạng trên (chặn đẩy nhầm 4G/Wi-Fi nhà)"
             isChecked = prefs.getBoolean(ProxyBridgeService.KEY_ONLY_MATCH_PREFIX, true)
@@ -117,7 +131,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         chkAutoPoll = CheckBox(this).apply {
-            text = "Tự động nhận lệnh /start, /off từ Google Chat (4 giây/lần)"
+            text = "Tự động nhận lệnh /start, /off & danh sách User từ Google Chat (4s/lần)"
             isChecked = prefs.getBoolean(ProxyBridgeService.KEY_AUTO_POLL, true)
         }
 
@@ -138,6 +152,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(ProxyBridgeService.EXTRA_IP_PREFIX, cfg.ipPrefix)
                     putExtra(ProxyBridgeService.EXTRA_ONLY_MATCH_PREFIX, cfg.onlyMatchPrefix)
                     putExtra(ProxyBridgeService.EXTRA_AUTO_START_ON_MATCH, cfg.autoStartOnMatch)
+                    putExtra(ProxyBridgeService.EXTRA_REQUIRE_AUTH, cfg.requireAuth)
                 }
                 ContextCompat.startForegroundService(this@MainActivity, intent)
                 refreshStatusView()
@@ -145,7 +160,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnSync = Button(this).apply {
-            text = "QUÉT MẠNG & ĐẨY IP NGAY"
+            text = "QUÉT MẠNG & ĐỒNG BỘ NGAY"
             setOnClickListener {
                 val cfg = saveConfig()
                 val intent = Intent(this@MainActivity, ProxyBridgeService::class.java).apply {
@@ -156,6 +171,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(ProxyBridgeService.EXTRA_IP_PREFIX, cfg.ipPrefix)
                     putExtra(ProxyBridgeService.EXTRA_ONLY_MATCH_PREFIX, cfg.onlyMatchPrefix)
                     putExtra(ProxyBridgeService.EXTRA_AUTO_START_ON_MATCH, cfg.autoStartOnMatch)
+                    putExtra(ProxyBridgeService.EXTRA_REQUIRE_AUTH, cfg.requireAuth)
                 }
                 ContextCompat.startForegroundService(this@MainActivity, intent)
             }
@@ -182,12 +198,14 @@ class MainActivity : AppCompatActivity() {
         root.addView(title)
         root.addView(txtStatus)
         root.addView(txtSync)
+        root.addView(txtClients)
         root.addView(lblUrl)
         root.addView(edtUrl)
         root.addView(lblPort)
         root.addView(edtPort)
         root.addView(lblPrefix)
         root.addView(edtPrefix)
+        root.addView(chkRequireAuth)
         root.addView(chkOnlyMatchPrefix)
         root.addView(chkAutoStartOnMatch)
         root.addView(chkAutoPoll)
@@ -208,7 +226,8 @@ class MainActivity : AppCompatActivity() {
         val autoStart: Boolean,
         val ipPrefix: String,
         val onlyMatchPrefix: Boolean,
-        val autoStartOnMatch: Boolean
+        val autoStartOnMatch: Boolean,
+        val requireAuth: Boolean
     )
 
     private fun saveConfig(): BridgeConfig {
@@ -219,6 +238,7 @@ class MainActivity : AppCompatActivity() {
         val ipPrefix = edtPrefix.text.toString().trim()
         val onlyMatchPrefix = chkOnlyMatchPrefix.isChecked
         val autoStartOnMatch = chkAutoStartOnMatch.isChecked
+        val requireAuth = chkRequireAuth.isChecked
 
         getSharedPreferences(ProxyBridgeService.PREFS_NAME, MODE_PRIVATE).edit()
             .putString(ProxyBridgeService.KEY_WEBHOOK_URL, url)
@@ -228,9 +248,10 @@ class MainActivity : AppCompatActivity() {
             .putString(ProxyBridgeService.KEY_IP_PREFIX, ipPrefix)
             .putBoolean(ProxyBridgeService.KEY_ONLY_MATCH_PREFIX, onlyMatchPrefix)
             .putBoolean(ProxyBridgeService.KEY_AUTO_START_ON_MATCH, autoStartOnMatch)
+            .putBoolean(ProxyBridgeService.KEY_REQUIRE_AUTH, requireAuth)
             .apply()
 
-        return BridgeConfig(url, port, autoPoll, autoStart, ipPrefix, onlyMatchPrefix, autoStartOnMatch)
+        return BridgeConfig(url, port, autoPoll, autoStart, ipPrefix, onlyMatchPrefix, autoStartOnMatch, requireAuth)
     }
 
     private fun refreshStatusView() {
@@ -243,6 +264,9 @@ class MainActivity : AppCompatActivity() {
             ?: ProxyBridgeService.DEFAULT_IP_PREFIX
         val syncMsg = prefs.getString(ProxyBridgeService.KEY_STATUS_SYNC, "Chưa kết nối") ?: ""
         val errMsg = prefs.getString(ProxyBridgeService.KEY_STATUS_ERROR, "") ?: ""
+        val activeSummary = prefs.getString(ProxyBridgeService.KEY_STATUS_ACTIVE_SUMMARY, "Chưa có máy nào đang chạy") ?: ""
+        val credsCount = prefs.getInt(ProxyBridgeService.KEY_STATUS_CREDS_COUNT, 0)
+        val authOn = prefs.getBoolean(ProxyBridgeService.KEY_REQUIRE_AUTH, true)
 
         val (stateText, colorHex) = when {
             running -> "ĐANG BẬT" to "#137333"
@@ -250,9 +274,11 @@ class MainActivity : AppCompatActivity() {
             else -> "ĐANG TẮT" to "#B3261E"
         }
         val endpoint = if (ip.isNotBlank()) "$ip:$port" else "Chưa nhận IP thuộc dải ${prefix.ifBlank { "Wi-Fi" }}"
+        val authStatus = if (authOn) "Xác thực 407: BẬT ($credsCount tài khoản)" else "Xác thực 407: TẮT"
         txtStatus.text = "Trạng thái: $stateText\nProxy: $endpoint"
         txtStatus.setTextColor(Color.parseColor(colorHex))
-        txtSync.text = if (errMsg.isNotBlank()) "$syncMsg\nLỗi: $errMsg" else syncMsg
+        txtSync.text = if (errMsg.isNotBlank()) "$authStatus\n$syncMsg\nLỗi: $errMsg" else "$authStatus\n$syncMsg"
+        txtClients.text = "Đang kết nối thực tế:\n$activeSummary"
     }
 
     override fun onResume() {

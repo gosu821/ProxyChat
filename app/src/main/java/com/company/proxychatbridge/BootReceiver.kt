@@ -22,6 +22,7 @@ class BootReceiver : BroadcastReceiver() {
             ?: ProxyBridgeService.DEFAULT_IP_PREFIX
         val onlyMatchPrefix = prefs.getBoolean(ProxyBridgeService.KEY_ONLY_MATCH_PREFIX, true)
         val autoStartOnMatch = prefs.getBoolean(ProxyBridgeService.KEY_AUTO_START_ON_MATCH, true)
+        val requireAuth = prefs.getBoolean(ProxyBridgeService.KEY_REQUIRE_AUTH, true)
 
         val svcIntent = Intent(context, ProxyBridgeService::class.java).apply {
             this.action = ProxyBridgeService.ACTION_START_BRIDGE
@@ -31,6 +32,7 @@ class BootReceiver : BroadcastReceiver() {
             putExtra(ProxyBridgeService.EXTRA_IP_PREFIX, ipPrefix)
             putExtra(ProxyBridgeService.EXTRA_ONLY_MATCH_PREFIX, onlyMatchPrefix)
             putExtra(ProxyBridgeService.EXTRA_AUTO_START_ON_MATCH, autoStartOnMatch)
+            putExtra(ProxyBridgeService.EXTRA_REQUIRE_AUTH, requireAuth)
         }
         try {
             ContextCompat.startForegroundService(context, svcIntent)

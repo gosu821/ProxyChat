@@ -61,7 +61,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "ProxyChatBridge v1.3 (Basic Auth + IP/Tên máy)"
+            text = "ProxyChatBridge v1.3.1 (Basic Auth + Fix 8080)"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
             setPadding(0, 0, 0, 16)

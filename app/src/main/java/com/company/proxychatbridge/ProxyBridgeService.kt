@@ -32,6 +32,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.BindException
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
@@ -170,6 +171,8 @@ class ProxyBridgeService : Service() {
     @Volatile private var maxDevices: Int = 5
     @Volatile private var cachedWifiIps: List<String> = emptyList()
     @Volatile private var lastPushedIp: String = ""
+    @Volatile private var boundPort: Int = -1
+    @Volatile private var lastBindError: String = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -508,6 +511,9 @@ class ProxyBridgeService : Service() {
                 val targetIp = getTargetIpv4()
                 if (targetIp.isNotEmpty()) {
                     inOfficeNetwork.set(true)
+                    if (proxyRunning.get() && boundPort != proxyPort) {
+                        stopProxyServer(updateUi = false)
+                    }
                     startProxyServer(targetIp)
                     try {
                         syncWithAppsScript(webhookUrl, setDesired = "ON", forcedIp = targetIp)
@@ -764,59 +770,117 @@ class ProxyBridgeService : Service() {
 
     @Synchronized
     private fun startProxyServer(knownIp: String = "") {
-        if (proxyRunning.get()) return
-        try {
-            val sock = ServerSocket()
-            sock.reuseAddress = true
-            sock.bind(InetSocketAddress("0.0.0.0", proxyPort))
-            serverSocket = sock
-            proxyRunning.set(true)
-            val ip = knownIp.ifBlank { getTargetIpv4() }
-            val authTag = if (requireAuth) " (Basic Auth)" else ""
-            updateNotification("Proxy ĐANG BẬT tại $ip:$proxyPort$authTag")
-            saveRuntimeStatus(
-                running = true,
-                waiting = false,
-                ip = ip,
-                syncMsg = "Proxy đã bật lúc ${nowTime()}",
-                errorMsg = ""
-            )
+        if (proxyRunning.get() && serverSocket?.isClosed == false && boundPort == proxyPort) return
 
-            acceptThread = Thread {
-                while (proxyRunning.get()) {
+        // Dam bao dong sach socket cu truoc khi mo lai (tranh EADDRINUSE khi /off -> /start nhanh)
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
+        boundPort = -1
+
+        var lastEx: Exception? = null
+        var openedSock: ServerSocket? = null
+
+        for (attempt in 1..4) {
+            var candidate: ServerSocket? = null
+            try {
+                candidate = ServerSocket()
+                candidate.reuseAddress = true
+                candidate.bind(InetSocketAddress("0.0.0.0", proxyPort), 64)
+                openedSock = candidate
+                lastEx = null
+                break
+            } catch (e: Exception) {
+                lastEx = e
+                try {
+                    candidate?.close()
+                } catch (_: Exception) {
+                }
+                if (attempt < 4) {
                     try {
-                        val client = sock.accept()
-                        clientPool.execute { handleClient(client) }
-                    } catch (_: Exception) {
-                        if (!proxyRunning.get()) break
+                        Thread.sleep(350L)
+                    } catch (_: InterruptedException) {
+                        break
                     }
                 }
-            }.apply {
-                isDaemon = true
-                start()
             }
-        } catch (e: Exception) {
+        }
+
+        if (openedSock == null) {
             proxyRunning.set(false)
-            updateNotification("Lỗi mở cổng $proxyPort")
+            val isAddrInUse = lastEx is BindException ||
+                (lastEx?.message?.contains("EADDRINUSE", ignoreCase = true) == true)
+            val friendlyErr = if (isAddrInUse) {
+                "Cổng $proxyPort đang bị ứng dụng khác chiếm (tắt EveryProxy hoặc đổi sang cổng 8081). [${lastEx?.message ?: "EADDRINUSE"}]"
+            } else {
+                lastEx?.message ?: "Bind failed"
+            }
+            lastBindError = friendlyErr
+            updateNotification("Lỗi mở cổng $proxyPort (EADDRINUSE)")
             saveRuntimeStatus(
                 running = false,
                 waiting = false,
                 ip = getTargetIpv4(),
                 syncMsg = "Không mở được cổng $proxyPort",
-                errorMsg = e.message ?: ""
+                errorMsg = friendlyErr
             )
+            return
+        }
+
+        val sock = openedSock
+        serverSocket = sock
+        boundPort = proxyPort
+        lastBindError = ""
+        proxyRunning.set(true)
+        val ip = knownIp.ifBlank { getTargetIpv4() }
+        val authTag = if (requireAuth) " (Basic Auth)" else ""
+        updateNotification("Proxy ĐANG BẬT tại $ip:$proxyPort$authTag")
+        saveRuntimeStatus(
+            running = true,
+            waiting = false,
+            ip = ip,
+            syncMsg = "Proxy đã bật lúc ${nowTime()}",
+            errorMsg = ""
+        )
+
+        acceptThread = Thread {
+            while (proxyRunning.get()) {
+                try {
+                    val client = sock.accept()
+                    clientPool.execute { handleClient(client) }
+                } catch (_: Exception) {
+                    if (!proxyRunning.get() || sock.isClosed) break
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
         }
     }
 
     @Synchronized
     private fun stopProxyServer(updateUi: Boolean = true) {
         proxyRunning.set(false)
+        boundPort = -1
+        lastBindError = ""
+        val oldSock = serverSocket
+        serverSocket = null
         try {
-            serverSocket?.close()
+            oldSock?.close()
         } catch (_: Exception) {
         }
-        serverSocket = null
         disconnectAllSockets()
+        val oldThread = acceptThread
+        acceptThread = null
+        if (oldThread != null && oldThread !== Thread.currentThread()) {
+            try {
+                oldThread.interrupt()
+                oldThread.join(350L)
+            } catch (_: Exception) {
+            }
+        }
         deviceStats.clear()
         if (updateUi) {
             val ip = getTargetIpv4()
@@ -1087,12 +1151,13 @@ class ProxyBridgeService : Service() {
 
         if (ip.isNotEmpty()) {
             val authInfo = if (requireAuth) " • Auth: $authUser" else " • Không Auth"
+            val keepErr = if (!proxyRunning.get() && lastBindError.isNotBlank()) lastBindError else ""
             saveRuntimeStatus(
                 running = proxyRunning.get(),
                 waiting = false,
                 ip = ip,
                 syncMsg = "Đồng bộ OK lúc ${nowTime()} (Chat: ${desired.ifEmpty { "?" }}$authInfo)",
-                errorMsg = ""
+                errorMsg = keepErr
             )
         }
         return desired.ifEmpty { null }

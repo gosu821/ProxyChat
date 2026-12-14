@@ -1,18 +1,14 @@
 var CONFIG_ = {
   ADMIN_EMAIL: "tungntt@fih-foxconn.com",
   ALLOWED_DOMAIN: "@fih-foxconn.com",
-  DEFAULT_MAX_USERS: 5,
-  AUTO_DELETE_MS: 5000,      // Tu xoa lenh nhanh sau 5 giay
-  PANEL_EXPIRE_SEC: 60,      // Tu quet xoa bang tuong tac neu quen dong sau 60 giay
-  SPACE_CACHE_SEC: 30,       // Cache danh sach thanh vien Space trong 30 giay
-  ACTIVE_WINDOW_MS: 45000,   // Coi user dang chay neu dien thoai bao co luu luong trong 45s gan nhat
-  CLEAN_ALL_IN_5S: false,    // Doi thanh true neu muon MOI tin nhan bot deu xoa sau 5 giay
-  // Bat buoc xac thuc User/Pass (HTTP 407) tren dien thoai
-  REQUIRE_PROXY_AUTH: true,
-  // Tu dong thu hoi quyen Proxy neu thanh vien roi khoi Space (can Admin go "bind" 1 lan trong Space)
-  AUTO_SYNC_SPACE_MEMBERS: true,
-  // (Tuy chon) Dan co dinh Space ID dang "spaces/AAAA..."; de trong bot se tu luu khi Admin go "bind" hoac "panel"
-  SPACE_NAME: "",
+  DEFAULT_PROXY_USER: "foxconn",
+  DEFAULT_PROXY_PASS: "fox2026",
+  DEFAULT_MAX_DEVICES: 5,     // So may ket noi dong thoi toi da (Admin doi duoc trong /user)
+  AUTO_DELETE_MS: 5000,       // Tu xoa lenh nhanh sau 5 giay
+  PANEL_EXPIRE_SEC: 60,       // Tu quet xoa bang tuong tac neu quen dong sau 60 giay
+  ACTIVE_WINDOW_MS: 45000,    // Coi may dang hoat dong neu dien thoai bao trong 45s gan nhat
+  MAX_RECENT_DEVICES: 20,     // Luu lich su 20 may gan nhat da dang nhap
+  CLEAN_ALL_IN_5S: false,     // Doi thanh true neu muon MOI tin nhan bot deu xoa sau 5 giay
   // Link cai Proxy Switcher and Manager chinh chu tren Store
   PROXY_SWITCHER_URL: "https://chromewebstore.google.com/detail/proxy-switcher-and-manage/onnfghpihccifgojkpnnncpagjcdbjod?hl=en"
 };
@@ -25,20 +21,7 @@ function nowVn_() {
   return new Date().toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" });
 }
 
-function normalizeUserId_(rawId) {
-  var s = String(rawId || "").trim();
-  if (!s) return "";
-  if (s.indexOf("users/") === 0) s = s.substring(6);
-  return s;
-}
-
-function emailToUsername_(email) {
-  var clean = String(email || "").trim().toLowerCase();
-  var idx = clean.indexOf("@");
-  return idx > 0 ? clean.substring(0, idx) : clean;
-}
-
-function generateProxyPass_() {
+function generateRandomPass_() {
   var chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   var out = "";
   for (var i = 0; i < 6; i++) {
@@ -47,42 +30,81 @@ function generateProxyPass_() {
   return out;
 }
 
-function getPrimarySpaceName_() {
-  if (CONFIG_.SPACE_NAME && CONFIG_.SPACE_NAME.indexOf("spaces/") === 0) {
-    return CONFIG_.SPACE_NAME.trim();
-  }
-  return String(getProp_().getProperty("PRIMARY_SPACE_NAME") || "").trim();
+function sanitizeCredField_(val, fallback) {
+  var clean = String(val || "").replace(/[\r\n:]/g, "").trim();
+  return clean || fallback;
 }
 
-function setPrimarySpaceName_(spaceName) {
-  var clean = String(spaceName || "").trim();
-  if (clean.indexOf("spaces/") === 0) {
-    getProp_().setProperty("PRIMARY_SPACE_NAME", clean);
-    CacheService.getScriptCache().remove("SPACE_MEMBERS_CACHE");
+// ===== BASIC AUTH CHUNG (ADMIN TU THAY TRONG CHAT / HUB BOT / APP APK) =====
+
+function getSharedAuth_() {
+  var raw = getProp_().getProperty("SHARED_AUTH");
+  if (raw) {
+    try {
+      var parsed = JSON.parse(raw);
+      if (parsed && parsed.username && parsed.password) {
+        return {
+          username: String(parsed.username),
+          password: String(parsed.password),
+          requireAuth: parsed.requireAuth !== false,
+          updatedAt: parsed.updatedAt || "",
+          updatedBy: parsed.updatedBy || "Admin",
+          version: Number(parsed.version || 1)
+        };
+      }
+    } catch (e) {}
   }
-  return getPrimarySpaceName_();
+  var init = {
+    username: CONFIG_.DEFAULT_PROXY_USER,
+    password: CONFIG_.DEFAULT_PROXY_PASS,
+    requireAuth: true,
+    updatedAt: nowVn_(),
+    updatedBy: "Mặc định",
+    version: 1
+  };
+  getProp_().setProperty("SHARED_AUTH", JSON.stringify(init));
+  return init;
 }
 
-function maybeBindPrimarySpace_(event, isAdmin) {
-  if (!isAdmin || isDmSpace_(event)) return;
-  var space = extractSpace_(event);
-  if (!space || !space.name) return;
-  if (!getPrimarySpaceName_()) {
-    setPrimarySpaceName_(space.name);
+function updateSharedAuth_(newUser, newPass, newRequireAuth, updatedBy) {
+  var lock = LockService.getScriptLock();
+  lock.tryLock(3000);
+  try {
+    var cur = getSharedAuth_();
+    var u = (newUser !== undefined && newUser !== null && String(newUser).trim() !== "")
+      ? sanitizeCredField_(newUser, cur.username)
+      : cur.username;
+    var p = (newPass !== undefined && newPass !== null && String(newPass).trim() !== "")
+      ? sanitizeCredField_(newPass, cur.password)
+      : cur.password;
+    var req = (typeof newRequireAuth === "boolean") ? newRequireAuth : cur.requireAuth;
+
+    var next = {
+      username: u,
+      password: p,
+      requireAuth: req,
+      updatedAt: nowVn_(),
+      updatedBy: updatedBy || "Admin",
+      version: Number(cur.version || 1) + 1
+    };
+    getProp_().setProperty("SHARED_AUTH", JSON.stringify(next));
+    return next;
+  } finally {
+    lock.releaseLock();
   }
 }
 
-function getMaxUsers_() {
-  var raw = Number(getProp_().getProperty("MAX_USERS_LIMIT"));
-  if (!raw || isNaN(raw) || raw < 1) return CONFIG_.DEFAULT_MAX_USERS;
+function getMaxDevices_() {
+  var raw = Number(getProp_().getProperty("MAX_DEVICES_LIMIT"));
+  if (!raw || isNaN(raw) || raw < 1) return CONFIG_.DEFAULT_MAX_DEVICES;
   return Math.min(100, Math.floor(raw));
 }
 
-function setMaxUsers_(val) {
+function setMaxDevices_(val) {
   var n = Math.floor(Number(val));
   if (isNaN(n) || n < 1) n = 1;
   if (n > 100) n = 100;
-  getProp_().setProperty("MAX_USERS_LIMIT", String(n));
+  getProp_().setProperty("MAX_DEVICES_LIMIT", String(n));
   return n;
 }
 
@@ -121,8 +143,10 @@ function setDeviceReport_(data) {
   return report;
 }
 
-function getTrackedUsers_() {
-  var raw = getProp_().getProperty("TRACKED_USERS");
+// ===== THEO DOI IP / TEN MAY DANG NHAP & CHAN IP =====
+
+function getBlockedIps_() {
+  var raw = getProp_().getProperty("BLOCKED_IPS");
   if (!raw) return {};
   try {
     return JSON.parse(raw);
@@ -131,102 +155,159 @@ function getTrackedUsers_() {
   }
 }
 
-function saveTrackedUsers_(usersObj) {
-  getProp_().setProperty("TRACKED_USERS", JSON.stringify(usersObj));
+function saveBlockedIps_(obj) {
+  getProp_().setProperty("BLOCKED_IPS", JSON.stringify(obj));
 }
 
-function getBlockedUsers_() {
-  var raw = getProp_().getProperty("BLOCKED_USERS");
-  if (!raw) return {};
-  try {
-    return JSON.parse(raw);
-  } catch (e) {
-    return {};
-  }
-}
-
-function saveBlockedUsers_(obj) {
-  getProp_().setProperty("BLOCKED_USERS", JSON.stringify(obj));
-}
-
-function getAdminProxyCred_() {
-  var raw = getProp_().getProperty("ADMIN_PROXY_CRED");
-  if (raw) {
-    try {
-      var parsed = JSON.parse(raw);
-      if (parsed && parsed.username && parsed.password) return parsed;
-    } catch (e) {}
-  }
-  var email = CONFIG_.ADMIN_EMAIL.toLowerCase();
-  var init = {
-    email: email,
-    username: emailToUsername_(email),
-    password: generateProxyPass_(),
-    chatUserId: "",
-    displayName: "Admin"
-  };
-  saveAdminProxyCred_(init);
-  return init;
-}
-
-function saveAdminProxyCred_(cred) {
-  getProp_().setProperty("ADMIN_PROXY_CRED", JSON.stringify(cred));
-}
-
-// Luu danh sach nguoi dung dang co luu luong thuc te do App Android bao cao len
-function getActiveProxyClients_() {
-  var raw = getProp_().getProperty("ACTIVE_PROXY_CLIENTS");
-  if (!raw) return { reportedAtMs: 0, reportedAt: "", clients: {} };
+function getDeviceMonitorState_() {
+  var raw = getProp_().getProperty("DEVICE_MONITOR");
+  if (!raw) return { reportedAtMs: 0, reportedAt: "", live: {}, recent: {} };
   try {
     var parsed = JSON.parse(raw);
     return {
       reportedAtMs: Number(parsed.reportedAtMs || 0),
       reportedAt: parsed.reportedAt || "",
-      clients: parsed.clients || {}
+      live: parsed.live || {},
+      recent: parsed.recent || {}
     };
   } catch (e) {
-    return { reportedAtMs: 0, reportedAt: "", clients: {} };
+    return { reportedAtMs: 0, reportedAt: "", live: {}, recent: {} };
   }
 }
 
-function parseAndSaveActiveClients_(rawClientsStr) {
-  var map = {};
-  var str = String(rawClientsStr || "").trim();
-  if (str) {
-    var entries = str.split(",");
-    for (var i = 0; i < entries.length && i < 50; i++) {
-      var parts = entries[i].split("|");
-      var u = String(parts[0] || "").trim().toLowerCase();
-      if (!u) continue;
-      map[u] = {
-        username: u,
-        clientIp: String(parts[1] || "").trim(),
-        conns: Math.max(0, Number(parts[2] || 0)),
-        idleSec: Math.max(0, Number(parts[3] || 0))
-      };
+// Format tu Android: "ip|hostname|conns|idleSec,ip2|hostname2|conns2|idleSec2"
+function saveLiveDevicesFromPhone_(rawClientsStr) {
+  var lock = LockService.getScriptLock();
+  lock.tryLock(2000);
+  try {
+    var st = getDeviceMonitorState_();
+    var nowStr = nowVn_();
+    var nowMs = Date.now();
+    var liveMap = {};
+    var recentMap = st.recent || {};
+    var str = String(rawClientsStr || "").trim();
+
+    if (str) {
+      var entries = str.split(",");
+      for (var i = 0; i < entries.length && i < 50; i++) {
+        var parts = entries[i].split("|");
+        var ip = String(parts[0] || "").trim();
+        if (!ip) continue;
+        var host = String(parts[1] || "").trim();
+        var conns = Math.max(0, Number(parts[2] || 0));
+        var idleSec = Math.max(0, Number(parts[3] || 0));
+
+        liveMap[ip] = {
+          ip: ip,
+          hostname: host,
+          conns: conns,
+          idleSec: idleSec
+        };
+
+        var prev = recentMap[ip] || {};
+        recentMap[ip] = {
+          ip: ip,
+          hostname: host || prev.hostname || "",
+          lastSeen: nowStr,
+          lastSeenMs: nowMs,
+          conns: conns
+        };
+      }
     }
+
+    // Giu toi da MAX_RECENT_DEVICES may gan nhat
+    var rKeys = Object.keys(recentMap);
+    if (rKeys.length > CONFIG_.MAX_RECENT_DEVICES) {
+      rKeys.sort(function(a, b) {
+        return Number(recentMap[b].lastSeenMs || 0) - Number(recentMap[a].lastSeenMs || 0);
+      });
+      var trimmed = {};
+      for (var k = 0; k < CONFIG_.MAX_RECENT_DEVICES; k++) {
+        trimmed[rKeys[k]] = recentMap[rKeys[k]];
+      }
+      recentMap = trimmed;
+    }
+
+    var nextState = {
+      reportedAtMs: nowMs,
+      reportedAt: nowStr,
+      live: liveMap,
+      recent: recentMap
+    };
+    getProp_().setProperty("DEVICE_MONITOR", JSON.stringify(nextState));
+    return nextState;
+  } finally {
+    lock.releaseLock();
   }
-  var payload = {
-    reportedAtMs: Date.now(),
-    reportedAt: nowVn_(),
-    clients: map
-  };
-  getProp_().setProperty("ACTIVE_PROXY_CLIENTS", JSON.stringify(payload));
-  return payload;
 }
 
-function getLiveClientForUser_(username, activeData, report) {
-  if (!report || !report.running) return null;
-  if (!activeData || !activeData.reportedAtMs) return null;
-  if ((Date.now() - activeData.reportedAtMs) > CONFIG_.ACTIVE_WINDOW_MS) return null;
-  var key = String(username || "").trim().toLowerCase();
-  var c = activeData.clients && activeData.clients[key] ? activeData.clients[key] : null;
-  if (!c) return null;
-  if (c.conns > 0 || c.idleSec <= 45) return c;
-  return null;
+function clearDeviceHistory_() {
+  var lock = LockService.getScriptLock();
+  lock.tryLock(2000);
+  try {
+    var st = getDeviceMonitorState_();
+    st.recent = {};
+    getProp_().setProperty("DEVICE_MONITOR", JSON.stringify(st));
+  } finally {
+    lock.releaseLock();
+  }
 }
 
-// ===== CHAT REST API: TOKEN, SPACE MEMBERS & AUTO-CLEAN =====
+function buildDeviceListForUi_() {
+  var report = getDeviceReport_();
+  var mon = getDeviceMonitorState_();
+  var isFresh = Boolean(report && report.running && mon.reportedAtMs && (Date.now() - mon.reportedAtMs <= CONFIG_.ACTIVE_WINDOW_MS));
+  var liveMap = isFresh ? (mon.live || {}) : {};
+  var recentMap = mon.recent || {};
+  var merged = {};
+
+  Object.keys(recentMap).forEach(function(ip) {
+    var r = recentMap[ip];
+    merged[ip] = {
+      ip: ip,
+      hostname: r.hostname || "",
+      active: false,
+      conns: 0,
+      idleSec: 999,
+      lastSeen: r.lastSeen || "",
+      lastSeenMs: Number(r.lastSeenMs || 0)
+    };
+  });
+
+  Object.keys(liveMap).forEach(function(ip) {
+    var l = liveMap[ip];
+    var isActive = (l.conns > 0 || l.idleSec <= 45);
+    var prev = merged[ip] || {};
+    merged[ip] = {
+      ip: ip,
+      hostname: l.hostname || prev.hostname || "",
+      active: isActive,
+      conns: l.conns,
+      idleSec: l.idleSec,
+      lastSeen: prev.lastSeen || mon.reportedAt || "",
+      lastSeenMs: prev.lastSeenMs || mon.reportedAtMs || 0
+    };
+  });
+
+  var rows = Object.keys(merged).map(function(ip) { return merged[ip]; });
+  rows.sort(function(a, b) {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    if (b.conns !== a.conns) return b.conns - a.conns;
+    return b.lastSeenMs - a.lastSeenMs;
+  });
+
+  var activeCount = rows.filter(function(r) { return r.active; }).length;
+  return { rows: rows, activeCount: activeCount, reportedAt: mon.reportedAt || "" };
+}
+
+function formatDeviceTitle_(dev) {
+  if (dev.hostname && dev.hostname !== dev.ip) {
+    return dev.hostname + " (" + dev.ip + ")";
+  }
+  return dev.ip;
+}
+
+// ===== CHAT REST API & HANG DOI AUTO-CLEAN =====
 
 function base64Url_(input) {
   var bytes = (typeof input === "string") ? Utilities.newBlob(input).getBytes() : input;
@@ -271,92 +352,6 @@ function getChatBotToken_() {
   var token = (JSON.parse(res.getContentText()) || {}).access_token || "";
   if (token) cache.put("CHAT_BOT_TOKEN", token, 3000);
   return token;
-}
-
-function fetchSpaceMembers_(forceRefresh) {
-  var spaceName = getPrimarySpaceName_();
-  if (!spaceName) {
-    return { ok: false, spaceName: "", members: [], byId: {}, byEmail: {}, error: "Chưa liên kết Space." };
-  }
-
-  var cache = CacheService.getScriptCache();
-  if (!forceRefresh) {
-    var cachedStr = cache.get("SPACE_MEMBERS_CACHE");
-    if (cachedStr) {
-      try {
-        var cachedObj = JSON.parse(cachedStr);
-        if (cachedObj && cachedObj.spaceName === spaceName) return cachedObj;
-      } catch (e) {}
-    }
-  }
-
-  var token = getChatBotToken_();
-  if (!token) {
-    return { ok: false, spaceName: spaceName, members: [], byId: {}, byEmail: {}, error: "Thiếu SA_JSON." };
-  }
-
-  var members = [];
-  var byId = {};
-  var byEmail = {};
-  var pageToken = "";
-  var pages = 0;
-
-  try {
-    do {
-      var url = "https://chat.googleapis.com/v1/" + spaceName + "/members?pageSize=100&filter=" +
-        encodeURIComponent('member.type = "HUMAN"');
-      if (pageToken) url += "&pageToken=" + encodeURIComponent(pageToken);
-
-      var res = UrlFetchApp.fetch(url, {
-        method: "get",
-        headers: { Authorization: "Bearer " + token },
-        muteHttpExceptions: true
-      });
-      var code = res.getResponseCode();
-      if (code < 200 || code >= 300) {
-        Logger.log("List members error (" + code + "): " + res.getContentText());
-        return { ok: false, spaceName: spaceName, members: [], byId: {}, byEmail: {}, error: "HTTP " + code };
-      }
-
-      var data = JSON.parse(res.getContentText());
-      var list = (data && Array.isArray(data.memberships)) ? data.memberships : [];
-      for (var i = 0; i < list.length; i++) {
-        var m = list[i];
-        var usr = m && m.member ? m.member : null;
-        if (!usr || usr.type !== "HUMAN") continue;
-        var st = String(m.state || "JOINED").toUpperCase();
-        if (st !== "JOINED") continue;
-
-        var uid = normalizeUserId_(usr.name);
-        var em = String(usr.email || "").trim().toLowerCase();
-        var item = {
-          userId: uid,
-          displayName: usr.displayName ? String(usr.displayName) : "",
-          email: em
-        };
-        members.push(item);
-        if (uid) byId[uid] = item;
-        if (em) byEmail[em] = item;
-      }
-
-      pageToken = data && data.nextPageToken ? String(data.nextPageToken) : "";
-      pages++;
-    } while (pageToken && pages < 5);
-
-    var result = {
-      ok: true,
-      spaceName: spaceName,
-      members: members,
-      byId: byId,
-      byEmail: byEmail,
-      fetchedAt: nowVn_()
-    };
-    cache.put("SPACE_MEMBERS_CACHE", JSON.stringify(result), CONFIG_.SPACE_CACHE_SEC);
-    return result;
-  } catch (err) {
-    Logger.log("fetchSpaceMembers_ error: " + String(err));
-    return { ok: false, spaceName: spaceName, members: [], byId: {}, byEmail: {}, error: String(err) };
-  }
 }
 
 function createChatMessage_(spaceName, messageObj, viewerName, isDm) {
@@ -541,7 +536,7 @@ function sendCleanMessage_(spaceName, userKey, messageObj, viewerName, isDm, aut
   return true;
 }
 
-// ===== TRICH XUAT DU LIEU, PHAN QUYEN & CAP TAI KHOAN PROXY (AUTH 407) =====
+// ===== TRICH XUAT DU LIEU SU KIEN GOOGLE CHAT =====
 
 function extractActor_(event, allowMessageSender) {
   var u = null;
@@ -553,8 +548,6 @@ function extractActor_(event, allowMessageSender) {
   }
   return {
     name: u && u.name ? String(u.name) : "",
-    userId: normalizeUserId_(u && u.name ? u.name : ""),
-    displayName: u && u.displayName ? String(u.displayName) : "",
     email: u && u.email ? String(u.email).trim().toLowerCase() : ""
   };
 }
@@ -587,118 +580,14 @@ function isValidCompanyEmail_(email) {
   return Boolean(email) && email.length > suffix.length && email.slice(-suffix.length) === suffix;
 }
 
-function authorizeAndTrack_(actor) {
-  var email = actor.email;
-  var uid = actor.userId;
-  var dName = actor.displayName || "";
-
+function checkChatAccess_(email) {
   if (email === CONFIG_.ADMIN_EMAIL.toLowerCase()) {
-    var adm = getAdminProxyCred_();
-    if (uid && adm.chatUserId !== uid) {
-      adm.chatUserId = uid;
-      if (dName) adm.displayName = dName;
-      saveAdminProxyCred_(adm);
-    }
-    return { allowed: true, isAdmin: true, userRecord: adm };
+    return { allowed: true, isAdmin: true };
   }
   if (!isValidCompanyEmail_(email)) {
     return { allowed: false, error: "Chỉ hỗ trợ email đuôi " + CONFIG_.ALLOWED_DOMAIN + "." };
   }
-
-  var blocked = getBlockedUsers_();
-  if (blocked[email]) {
-    return { allowed: false, error: "Tài khoản Proxy của bạn đang bị Admin khóa. Liên hệ " + CONFIG_.ADMIN_EMAIL + "." };
-  }
-
-  var maxUsers = getMaxUsers_();
-  var lock = LockService.getScriptLock();
-  lock.tryLock(3000);
-  try {
-    var users = getTrackedUsers_();
-    var now = nowVn_();
-    if (users[email]) {
-      users[email].lastSeen = now;
-      users[email].hits = (users[email].hits || 0) + 1;
-      if (uid) users[email].chatUserId = uid;
-      if (dName) users[email].displayName = dName;
-      if (!users[email].username) users[email].username = emailToUsername_(email);
-      if (!users[email].password) users[email].password = generateProxyPass_();
-    } else {
-      if (Object.keys(users).length >= maxUsers) {
-        return {
-          allowed: false,
-          error: "Đã đủ giới hạn " + maxUsers + "/" + maxUsers + " tài khoản Proxy. Liên hệ " + CONFIG_.ADMIN_EMAIL + " để mở thêm slot."
-        };
-      }
-      users[email] = {
-        email: email,
-        username: emailToUsername_(email),
-        password: generateProxyPass_(),
-        chatUserId: uid,
-        displayName: dName,
-        firstSeen: now,
-        lastSeen: now,
-        hits: 1
-      };
-    }
-    saveTrackedUsers_(users);
-    return { allowed: true, isAdmin: false, userRecord: users[email] };
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-function buildAllowedCredentialsForPhone_() {
-  var list = [];
-  var adm = getAdminProxyCred_();
-  list.push({
-    u: adm.username,
-    e: adm.email,
-    p: adm.password,
-    admin: true
-  });
-
-  var users = getTrackedUsers_();
-  var blocked = getBlockedUsers_();
-  var spaceInfo = CONFIG_.AUTO_SYNC_SPACE_MEMBERS ? fetchSpaceMembers_(false) : { ok: false, byId: {}, byEmail: {} };
-  var changed = false;
-
-  Object.keys(users).forEach(function(email) {
-    if (blocked[email]) return;
-    var u = users[email];
-    if (!u) return;
-
-    // Neu da lien ket Space va bi xoa khoi Space -> tu dong loai khoi danh sach cap quyen tren dien thoai
-    var uid = normalizeUserId_(u.chatUserId);
-    if (CONFIG_.AUTO_SYNC_SPACE_MEMBERS && spaceInfo.ok && uid) {
-      var stillInSpace = Boolean(spaceInfo.byId[uid] || spaceInfo.byEmail[email]);
-      if (!stillInSpace) {
-        delete users[email];
-        changed = true;
-        return;
-      }
-    }
-
-    if (!u.username) {
-      u.username = emailToUsername_(email);
-      changed = true;
-    }
-    if (!u.password) {
-      u.password = generateProxyPass_();
-      changed = true;
-    }
-    list.push({
-      u: u.username,
-      e: email,
-      p: u.password,
-      admin: false
-    });
-  });
-
-  if (changed) {
-    saveTrackedUsers_(users);
-  }
-  return list;
+  return { allowed: true, isAdmin: false };
 }
 
 function extractParam_(event, key) {
@@ -711,23 +600,27 @@ function extractParam_(event, key) {
   return "";
 }
 
-function extractDropdownValue_(event) {
+function extractFormInput_(event, fieldName) {
   try {
     var inputs = event && event.commonEventObject && event.commonEventObject.formInputs;
-    if (inputs && inputs.proxy_menu && inputs.proxy_menu.stringInputs && inputs.proxy_menu.stringInputs.value) {
-      return String(inputs.proxy_menu.stringInputs.value[0]).trim().toUpperCase();
+    if (inputs && inputs[fieldName] && inputs[fieldName].stringInputs && inputs[fieldName].stringInputs.value) {
+      return String(inputs[fieldName].stringInputs.value[0]);
     }
   } catch (e) {}
-  return "STATUS";
+  return "";
 }
 
-function extractMessageText_(event) {
+function extractDropdownValue_(event) {
+  return (extractFormInput_(event, "proxy_menu") || "STATUS").trim().toUpperCase();
+}
+
+function extractRawMessageText_(event) {
   var msg = null;
   if (event && event.chat && event.chat.messagePayload && event.chat.messagePayload.message) msg = event.chat.messagePayload.message;
   else if (event && event.message) msg = event.message;
   if (!msg) return "";
   var raw = (msg.argumentText !== undefined && msg.argumentText !== null) ? msg.argumentText : (msg.text || "");
-  return String(raw).trim().toLowerCase();
+  return String(raw).trim();
 }
 
 function wrapCreate_(messageObj, viewerName, isDm) {
@@ -749,7 +642,7 @@ function wrapSilentAck_(toastText) {
   };
 }
 
-// ===== GIAO DIEN THE GOOGLE CHAT (DUNG VOI PROXY SWITCHER TREN STORE) =====
+// ===== GIAO DIEN THE GOOGLE CHAT (HUB BOT + BASIC AUTH + IP/TEN MAY) =====
 
 function buildLauncherCard_() {
   var buttons = [{
@@ -769,13 +662,13 @@ function buildLauncherCard_() {
       card: {
         header: {
           title: "Foxconn Proxy Hub",
-          subtitle: "Cài Proxy Switcher từ Store → nhập IP + User/Pass riêng của bạn"
+          subtitle: "Basic Auth (User/Pass) • Nhập vào Proxy Switcher"
         },
         sections: [{
           widgets: [
             {
               textParagraph: {
-                text: "Bấm <b>Mở bảng Proxy</b> (hoặc gõ <b>/status</b>) để xem IP hiện tại cùng <b>Username / Password</b> riêng (chỉ mình bạn thấy). Proxy tự chặn người không có tài khoản hợp lệ."
+                text: "Bấm <b>Mở bảng Proxy</b> (hoặc gõ <b>/status</b>) để xem <b>IP:Port</b> và <b>User/Pass Basic Auth</b> hiện tại (chỉ mình bạn thấy). Admin có thể đổi User/Pass trực tiếp ngay trong bảng này."
               }
             },
             { buttonList: { buttons: buttons } }
@@ -786,51 +679,51 @@ function buildLauncherCard_() {
   };
 }
 
-function buildQuickReplyText_(cmd, isAdmin, userRec, noteText) {
+function buildQuickReplyText_(cmd, isAdmin, noteText) {
   var desired = getDesiredState_();
   var report = getDeviceReport_();
+  var auth = getSharedAuth_();
+  var devInfo = buildDeviceListForUi_();
   var endpoint = (report && report.ip) ? (report.ip + ":" + report.port) : "Chưa có IP";
   var runningText = (report && report.running) ? "ĐANG BẬT" : "ĐANG TẮT";
   var timeText = (report && report.updatedAt) ? report.updatedAt : "Chưa cập nhật";
   var sec = Math.round(CONFIG_.AUTO_DELETE_MS / 1000);
-  var uname = (userRec && userRec.username) ? userRec.username : "-";
-  var upass = (userRec && userRec.password) ? userRec.password : "-";
+  var authLine = auth.requireAuth
+    ? ("*Basic Auth:* `" + auth.username + "` / `" + auth.password + "`")
+    : "*Basic Auth:* Đang tắt (không cần mật khẩu)";
 
   if (noteText) {
     return { text: noteText + "\n_(Tự xóa sau " + sec + "s)_" };
   }
   if (cmd === "PING") {
     return {
-      text: "*PONG!* `" + endpoint + "` | Server: " + runningText + "\nCập nhật: " + timeText + "\n_(Tự xóa sau " + sec + "s)_"
+      text: "*PONG!* `" + endpoint + "` | " + runningText + " | Đang kết nối: *" + devInfo.activeCount + " máy*\nCập nhật: " + timeText + "\n_(Tự xóa sau " + sec + "s)_"
     };
   }
-  var extra = isAdmin ? (" | Lệnh ĐT: " + desired) : "";
+  var extra = isAdmin ? (" | Lệnh ĐT: " + desired + " | Đang chạy: " + devInfo.activeCount + " máy") : "";
   return {
-    text: "*Proxy:* `" + endpoint + "`\n*Trạng thái:* " + ((report && report.ssid) ? report.ssid : "Wi-Fi") + " | " + runningText + extra + "\n*Tài khoản của bạn:* `" + uname + "` / `" + upass + "`\n*Cập nhật:* " + timeText + "\n_(Tự xóa sau " + sec + "s — bấm thẻ Hub nếu cần giữ lâu hơn để copy)_"
+    text: "*Proxy:* `" + endpoint + "`\n*Trạng thái:* " + ((report && report.ssid) ? report.ssid : "Wi-Fi") + " | " + runningText + extra + "\n" + authLine + "\n*Cập nhật:* " + timeText + "\n_(Tự xóa sau " + sec + "s — bấm thẻ Hub nếu muốn mở lâu hơn để copy)_"
   };
 }
 
-function buildPrivateCard_(isAdmin, userRec, viewMode, noteText) {
-  var mode = (viewMode === "PING" || (viewMode === "USERS" && isAdmin)) ? viewMode : "STATUS";
+function buildPrivateCard_(isAdmin, viewMode, noteText) {
+  var mode = (viewMode === "PING" || ((viewMode === "USERS" || viewMode === "AUTH") && isAdmin)) ? viewMode : "STATUS";
   var desired = getDesiredState_();
   var report = getDeviceReport_();
-  var activeData = getActiveProxyClients_();
+  var auth = getSharedAuth_();
+  var devInfo = buildDeviceListForUi_();
+  var maxDev = getMaxDevices_();
   var endpoint = (report && report.ip) ? (report.ip + ":" + report.port) : "Chưa có IP từ điện thoại";
   var runningText = (report && report.running) ? "ĐANG BẬT" : "ĐANG TẮT";
   var timeText = (report && report.updatedAt) ? report.updatedAt : "Chưa cập nhật";
-  var uname = (userRec && userRec.username) ? userRec.username : "-";
-  var upass = (userRec && userRec.password) ? userRec.password : "-";
-  var myLive = getLiveClientForUser_(uname, activeData, report);
-  var myConnText = myLive
-    ? ("🟢 Đang kết nối (" + myLive.conns + " luồng • IP: " + (myLive.clientIp || "LAN") + ")")
-    : "⚪ Chưa thấy lưu lượng từ tài khoản này";
 
   var items = [
-    { text: "Xem IP & Tài khoản Proxy (/status)", value: "STATUS", selected: mode === "STATUS" },
+    { text: "Xem IP & Basic Auth (/status)", value: "STATUS", selected: mode === "STATUS" },
     { text: "Ping kiểm tra (/ping)", value: "PING", selected: mode === "PING" }
   ];
   if (isAdmin) {
-    items.push({ text: "[Admin] Ai đang dùng & Khóa (/user)", value: "USERS", selected: mode === "USERS" });
+    items.push({ text: "[Admin] Máy đang đăng nhập (/user)", value: "USERS", selected: mode === "USERS" });
+    items.push({ text: "[Admin] Đổi User/Pass Basic Auth", value: "AUTH", selected: mode === "AUTH" });
     items.push({ text: "[Admin] Bật Server điện thoại (/start)", value: "START", selected: false });
     items.push({ text: "[Admin] Tắt Server điện thoại (/off)", value: "OFF", selected: false });
   }
@@ -845,73 +738,86 @@ function buildPrivateCard_(isAdmin, userRec, viewMode, noteText) {
     }
   }];
 
-  if (mode === "PING") {
-    widgets.push({ decoratedText: { topLabel: "Kết quả Ping", text: "PONG! " + endpoint + " | " + runningText } });
-    widgets.push({ decoratedText: { topLabel: "Trạng thái kết nối của bạn", text: myConnText } });
-    widgets.push({ decoratedText: { topLabel: "Đồng bộ gần nhất", text: timeText } });
-  } else if (mode === "USERS" && isAdmin) {
-    var users = getTrackedUsers_();
-    var keys = Object.keys(users);
-    var maxUsers = getMaxUsers_();
-    var activeCount = 0;
-
-    var rows = [];
-    for (var i = 0; i < keys.length; i++) {
-      var u = users[keys[i]];
-      var live = getLiveClientForUser_(u.username || emailToUsername_(u.email), activeData, report);
-      if (live) activeCount++;
-      rows.push({ u: u, live: live });
-    }
-    // Dua nguoi dang ket noi thuc te len dau danh sach
-    rows.sort(function(a, b) {
-      var la = a.live ? 1 : 0;
-      var lb = b.live ? 1 : 0;
-      if (la !== lb) return lb - la;
-      return String(a.u.email).localeCompare(String(b.u.email));
-    });
-
-    var spaceName = getPrimarySpaceName_();
-    var topSummary = spaceName
-      ? ("Xác thực HTTP 407 • Đã gắn Space")
-      : ("Xác thực HTTP 407 • Gõ 'bind' trong Space để tự thu hồi khi rời nhóm");
-
+  if (mode === "AUTH" && isAdmin) {
     widgets.push({
       decoratedText: {
-        topLabel: topSummary,
-        text: "Đang chạy thực tế: " + activeCount + " máy | Đã cấp slot: " + keys.length + "/" + maxUsers
+        topLabel: "Basic Auth hiện tại (đồng bộ sang điện thoại sau ~4s)",
+        text: (auth.requireAuth ? "🔒 ĐANG BẬT 407" : "🔓 ĐANG TẮT") + " | " + auth.username + " / " + auth.password
+      }
+    });
+    widgets.push({
+      textInput: {
+        name: "auth_user",
+        label: "Username Basic Auth",
+        value: auth.username
+      }
+    });
+    widgets.push({
+      textInput: {
+        name: "auth_pass",
+        label: "Password Basic Auth (đổi sẽ cắt ngay các máy đang dùng pass cũ)",
+        value: auth.password
+      }
+    });
+    widgets.push({
+      buttonList: {
+        buttons: [
+          { text: "Lưu User/Pass", onClick: { action: { function: "onSaveBasicAuth" } } },
+          { text: "Đổi Pass ngẫu nhiên", onClick: { action: { function: "onRandomBasicPass" } } },
+          {
+            text: auth.requireAuth ? "Tắt Auth 407" : "Bật Auth 407",
+            onClick: { action: { function: "onToggleRequireAuth" } }
+          }
+        ]
+      }
+    });
+    widgets.push({
+      textParagraph: {
+        text: "<i>Mẹo nhanh: bạn cũng có thể gõ thẳng <b>auth user mới pass mới</b> hoặc <b>pass matkhaumoi</b> trong khung chat. Cập nhật lần cuối: " + (auth.updatedAt || "--") + " (" + auth.updatedBy + ").</i>"
+      }
+    });
+  } else if (mode === "PING") {
+    widgets.push({ decoratedText: { topLabel: "Kết quả Ping", text: "PONG! " + endpoint + " | " + runningText } });
+    widgets.push({ decoratedText: { topLabel: "Máy đang kết nối", text: devInfo.activeCount + " / " + maxDev + " máy tối đa" } });
+    widgets.push({ decoratedText: { topLabel: "Đồng bộ gần nhất", text: timeText } });
+  } else if (mode === "USERS" && isAdmin) {
+    widgets.push({
+      decoratedText: {
+        topLabel: "Theo dõi máy đã đăng nhập (Tên máy / IP LAN)",
+        text: "Đang dùng: " + devInfo.activeCount + " máy | Giới hạn: " + maxDev + " máy đồng thời"
       }
     });
 
     widgets.push({
       buttonList: {
         buttons: [
-          { text: "-1 Slot", onClick: { action: { function: "onChangeLimit", parameters: [{ key: "delta", value: "-1" }] } } },
-          { text: "+1 Slot", onClick: { action: { function: "onChangeLimit", parameters: [{ key: "delta", value: "1" }] } } },
-          { text: "+5 Slot", onClick: { action: { function: "onChangeLimit", parameters: [{ key: "delta", value: "5" }] } } }
+          { text: "-1 Máy", onClick: { action: { function: "onChangeLimit", parameters: [{ key: "delta", value: "-1" }] } } },
+          { text: "+1 Máy", onClick: { action: { function: "onChangeLimit", parameters: [{ key: "delta", value: "1" }] } } },
+          { text: "Đổi Pass (Ngắt hết)", onClick: { action: { function: "onRandomBasicPass", parameters: [{ key: "returnMode", value: "USERS" }] } } }
         ]
       }
     });
 
-    if (rows.length === 0) {
-      widgets.push({ textParagraph: { text: "<i>Chưa có đồng nghiệp nào lấy tài khoản Proxy.</i>" } });
+    var blockedIps = getBlockedIps_();
+    if (devInfo.rows.length === 0) {
+      widgets.push({ textParagraph: { text: "<i>Chưa có máy nào đăng nhập Proxy.</i>" } });
     } else {
-      for (var r = 0; r < rows.length; r++) {
-        var usr = rows[r].u;
-        var lv = rows[r].live;
-        var unameRow = usr.username || emailToUsername_(usr.email);
-        var stateTxt = lv
-          ? ("🟢 ĐANG DÙNG (" + lv.conns + " luồng • " + (lv.clientIp || "LAN") + ")")
-          : ("⚪ Chưa chạy • Gọi bot: " + (usr.lastSeen || "--"));
+      for (var i = 0; i < devInfo.rows.length; i++) {
+        var d = devInfo.rows[i];
+        var isBlocked = Boolean(blockedIps[d.ip]);
+        var stateTxt = d.active
+          ? ("🟢 ĐANG DÙNG • " + d.conns + " luồng kết nối")
+          : ("⚪ Đã ngắt • Gần nhất: " + (d.lastSeen || "--"));
         widgets.push({
           decoratedText: {
-            topLabel: (r + 1) + ". " + usr.email + " (User: " + unameRow + ")",
-            text: stateTxt,
+            topLabel: (i + 1) + ". " + formatDeviceTitle_(d),
+            text: isBlocked ? ("🔒 Đang bị chặn IP | " + stateTxt) : stateTxt,
             button: {
-              text: "Khóa",
+              text: isBlocked ? "Bỏ chặn" : "Chặn IP",
               onClick: {
                 action: {
-                  function: "onKickUser",
-                  parameters: [{ key: "targetEmail", value: usr.email }]
+                  function: isBlocked ? "onUnblockIp" : "onBlockIp",
+                  parameters: [{ key: "targetIp", value: d.ip }]
                 }
               }
             }
@@ -920,22 +826,21 @@ function buildPrivateCard_(isAdmin, userRec, viewMode, noteText) {
       }
     }
 
-    var blocked = getBlockedUsers_();
-    var bKeys = Object.keys(blocked);
+    var bKeys = Object.keys(blockedIps);
     if (bKeys.length > 0) {
-      widgets.push({ textParagraph: { text: "<b>Đã khóa (" + bKeys.length + ") — trả lỗi 407 ngay lập tức:</b>" } });
+      widgets.push({ textParagraph: { text: "<b>Danh sách IP đang chặn (" + bKeys.length + "):</b>" } });
       for (var j = 0; j < bKeys.length; j++) {
-        var bEmail = bKeys[j];
+        var bip = bKeys[j];
         widgets.push({
           decoratedText: {
-            topLabel: "🔒 " + bEmail,
-            text: "Đã ngắt từ " + blocked[bEmail],
+            topLabel: "🔒 " + bip,
+            text: "Chặn từ " + blockedIps[bip],
             button: {
-              text: "Mở khóa",
+              text: "Bỏ chặn",
               onClick: {
                 action: {
-                  function: "onUnblockUser",
-                  parameters: [{ key: "targetEmail", value: bEmail }]
+                  function: "onUnblockIp",
+                  parameters: [{ key: "targetIp", value: bip }]
                 }
               }
             }
@@ -943,25 +848,44 @@ function buildPrivateCard_(isAdmin, userRec, viewMode, noteText) {
         });
       }
     }
+
+    if (devInfo.rows.length > 0) {
+      widgets.push({
+        buttonList: {
+          buttons: [{
+            text: "Xóa lịch sử máy đã ngắt",
+            onClick: { action: { function: "onClearHistory" } }
+          }]
+        }
+      });
+    }
   } else {
-    widgets.push({ decoratedText: { topLabel: "Địa chỉ Proxy (HTTP)", text: endpoint } });
+    widgets.push({ decoratedText: { topLabel: "Địa chỉ Proxy (HTTP / HTTPS)", text: endpoint } });
     widgets.push({
       decoratedText: {
         topLabel: "Server điện thoại",
-        text: ((report && report.ssid) ? report.ssid : "Wi-Fi") + " | " + runningText + (isAdmin ? (" (Lệnh: " + desired + ")") : "")
+        text: ((report && report.ssid) ? report.ssid : "Wi-Fi") + " | " + runningText + (isAdmin ? (" (Lệnh: " + desired + " • " + devInfo.activeCount + " máy đang dùng)") : "")
       }
     });
-    widgets.push({
-      decoratedText: {
-        topLabel: "Username & Password riêng (nhập vào Proxy Switcher)",
-        text: "User: " + uname + "   |   Pass: " + upass,
-        button: {
-          text: "Đổi Pass",
-          onClick: { action: { function: "onResetMyPass" } }
+
+    var authWidget = {
+      topLabel: "Basic Auth (nhập vào Proxy Switcher)",
+      text: auth.requireAuth
+        ? ("User: " + auth.username + "   |   Pass: " + auth.password)
+        : "Đang tắt xác thực (không cần User/Pass)"
+    };
+    if (isAdmin) {
+      authWidget.button = {
+        text: "Đổi User/Pass",
+        onClick: {
+          action: {
+            function: "onRefreshPanel",
+            parameters: [{ key: "mode", value: "AUTH" }]
+          }
         }
-      }
-    });
-    widgets.push({ decoratedText: { topLabel: "Kết nối của bạn", text: myConnText } });
+      };
+    }
+    widgets.push({ decoratedText: authWidget });
     widgets.push({ decoratedText: { topLabel: "Cập nhật lần cuối", text: timeText } });
   }
 
@@ -1015,55 +939,53 @@ function handleCommand_(event, rawCmd, isUpdate, allowMessageSender, autoDeleteQ
   var spaceName = (space && space.name) ? String(space.name) : "";
   var isDm = isDmSpace_(event);
   var userKey = spaceName + "|" + (actor.email || actor.name || "anon");
-  var auth = authorizeAndTrack_(actor);
+  var access = checkChatAccess_(actor.email);
 
-  if (auth.allowed && auth.isAdmin) {
-    maybeBindPrimarySpace_(event, true);
-  }
-
-  if (!auth.allowed) {
-    if (!isUpdate && sendCleanMessage_(spaceName, userKey, { text: auth.error }, actor.name, isDm, true)) {
+  if (!access.allowed) {
+    if (!isUpdate && sendCleanMessage_(spaceName, userKey, { text: access.error }, actor.name, isDm, true)) {
       return wrapSilentAck_("Đã tự dọn tin nhắn.");
     }
     return isUpdate
-      ? wrapUpdate_({ cardsV2: [{ cardId: "proxy_denied", card: { sections: [{ widgets: [{ textParagraph: { text: auth.error } }] }] } }] })
-      : wrapCreate_({ text: auth.error }, actor.name, isDm);
+      ? wrapUpdate_({ cardsV2: [{ cardId: "proxy_denied", card: { sections: [{ widgets: [{ textParagraph: { text: access.error } }] }] } }] })
+      : wrapCreate_({ text: access.error }, actor.name, isDm);
   }
 
   var cmd = String(rawCmd || "STATUS").toUpperCase();
   if (cmd === "START") cmd = "ON";
   var viewMode = "STATUS";
   var note = "";
-  var userRec = auth.userRecord;
 
   if (cmd === "ON" || cmd === "OFF") {
-    if (!auth.isAdmin) {
-      note = "Từ chối: chỉ Admin mới bật/tắt Proxy trên điện thoại (/start, /off). Bạn bật/tắt trên trình duyệt bằng icon Proxy Switcher.";
+    if (!access.isAdmin) {
+      note = "Từ chối: chỉ Admin mới bật/tắt Proxy trên điện thoại (/start, /off).";
     } else {
       setDesiredState_(cmd);
       var cmdLabel = (cmd === "ON") ? "/start (Bật Server điện thoại)" : "/off (Tắt Server điện thoại)";
       note = "Đã gửi lệnh *" + cmdLabel + "* (điện thoại áp dụng sau ~4 giây).";
     }
   } else if (cmd === "USERS" || cmd === "USER") {
-    if (!auth.isAdmin) note = "Từ chối: chỉ Admin mới xem được danh sách /user.";
+    if (!access.isAdmin) note = "Từ chối: chỉ Admin mới xem được danh sách máy đăng nhập (/user).";
     else viewMode = "USERS";
+  } else if (cmd === "AUTH") {
+    if (!access.isAdmin) note = "Từ chối: chỉ Admin mới đổi được User/Pass Basic Auth.";
+    else viewMode = "AUTH";
   } else if (cmd === "PING") {
     viewMode = "PING";
   }
 
   if (isUpdate) {
     extendPanelExpiry_(extractClickedMessageName_(event));
-    return wrapUpdate_(buildPrivateCard_(auth.isAdmin, userRec, viewMode, note));
+    return wrapUpdate_(buildPrivateCard_(access.isAdmin, viewMode, note));
   }
 
-  if (autoDeleteQuick && viewMode !== "USERS") {
-    var quickMsg = buildQuickReplyText_(cmd, auth.isAdmin, userRec, note);
+  if (autoDeleteQuick && viewMode !== "USERS" && viewMode !== "AUTH") {
+    var quickMsg = buildQuickReplyText_(cmd, access.isAdmin, note);
     if (sendCleanMessage_(spaceName, userKey, quickMsg, actor.name, isDm, true)) {
       return wrapSilentAck_("Đã tự dọn tin nhắn.");
     }
   }
 
-  var card = buildPrivateCard_(auth.isAdmin, userRec, viewMode, note);
+  var card = buildPrivateCard_(access.isAdmin, viewMode, note);
   if (sendCleanMessage_(spaceName, userKey, card, actor.name, isDm, false)) {
     return wrapSilentAck_("Đã mở bảng Proxy.");
   }
@@ -1073,13 +995,6 @@ function handleCommand_(event, rawCmd, isUpdate, allowMessageSender, autoDeleteQ
 // ===== SU KIEN GOOGLE CHAT =====
 
 function onAddedToSpace(event) {
-  var actor = extractActor_(event, false);
-  if (actor.email === CONFIG_.ADMIN_EMAIL.toLowerCase()) {
-    var space = extractSpace_(event);
-    if (space && space.name && !isDmSpace_(event)) {
-      setPrimarySpaceName_(space.name);
-    }
-  }
   return wrapCreate_(buildLauncherCard_(), "", true);
 }
 
@@ -1107,46 +1022,21 @@ function onMessage(event) {
     var space = extractSpace_(event);
     var spaceName = (space && space.name) ? String(space.name) : "";
     var isDm = isDmSpace_(event);
-    var text = extractMessageText_(event);
+    var rawText = extractRawMessageText_(event);
+    var lower = rawText.toLowerCase();
     var isAdmin = (actor.email === CONFIG_.ADMIN_EMAIL.toLowerCase());
 
-    if (isAdmin && !isDm && spaceName) {
-      maybeBindPrimarySpace_(event, true);
-    }
-
-    if (text === "bind" || text === "/bind") {
-      if (!isAdmin) {
-        if (sendCleanMessage_(spaceName, actor.email, { text: "Chỉ Admin mới liên kết được Space." }, actor.name, isDm, true)) {
-          return wrapSilentAck_("Đã tự dọn tin nhắn.");
-        }
-        return wrapCreate_({ text: "Chỉ Admin mới liên kết được Space." }, actor.name, isDm);
-      }
-      if (isDm || !spaceName) {
-        return wrapCreate_({ text: "Hãy gõ lệnh bind bên trong Space nhóm (không phải chat 1-1)." }, actor.name, isDm);
-      }
-      setPrimarySpaceName_(spaceName);
-      var sp = fetchSpaceMembers_(true);
-      var bindTxt = sp.ok
-        ? ("Đã liên kết Space `" + spaceName + "` (" + sp.members.length + " thành viên). Ai rời khỏi Space sẽ tự động bị ngắt Proxy (407).")
-        : ("Đã lưu Space `" + spaceName + "`, nhưng chưa đọc được danh sách thành viên (" + sp.error + ").");
-      if (sendCleanMessage_(spaceName, actor.email, { text: bindTxt }, actor.name, isDm, true)) {
-        return wrapSilentAck_("Đã liên kết Space.");
-      }
-      return wrapCreate_({ text: bindTxt }, actor.name, isDm);
-    }
-
-    if (text === "panel" || text === "/panel") {
+    if (lower === "panel" || lower === "/panel") {
       if (!isAdmin) {
         if (sendCleanMessage_(spaceName, actor.email, { text: "Chỉ Admin mới tạo được thẻ ghim." }, actor.name, isDm, true)) {
           return wrapSilentAck_("Đã tự dọn tin nhắn.");
         }
         return wrapCreate_({ text: "Chỉ Admin mới tạo được thẻ ghim." }, actor.name, isDm);
       }
-      if (!isDm && spaceName) setPrimarySpaceName_(spaceName);
       return wrapCreate_(buildLauncherCard_(), "", true);
     }
 
-    if (text === "clean" || text === "/clean") {
+    if (lower === "clean" || lower === "/clean") {
       if (isAdmin) {
         var n = cleanAllTrackedNow_();
         if (sendCleanMessage_(spaceName, actor.email, { text: "Đã dọn sạch " + n + " thẻ bot cũ." }, actor.name, isDm, true)) {
@@ -1156,16 +1046,60 @@ function onMessage(event) {
       }
     }
 
-    if (text.indexOf("limit ") === 0 || text.indexOf("/limit ") === 0) {
+    // Lenh doi nhanh Basic Auth trong chat: "auth user pass" hoac "pass newpass" hoac "pass random"
+    if (lower === "auth" || lower === "/auth") {
+      return handleCommand_(event, "AUTH", false, true, false);
+    }
+
+    if (lower.indexOf("auth ") === 0 || lower.indexOf("/auth ") === 0) {
       if (!isAdmin) {
-        if (sendCleanMessage_(spaceName, actor.email, { text: "Chỉ Admin mới đổi được giới hạn người dùng." }, actor.name, isDm, true)) {
+        if (sendCleanMessage_(spaceName, actor.email, { text: "Chỉ Admin mới đổi được User/Pass Basic Auth." }, actor.name, isDm, true)) {
           return wrapSilentAck_("Đã tự dọn tin nhắn.");
         }
-        return wrapCreate_({ text: "Chỉ Admin mới đổi được giới hạn người dùng." }, actor.name, isDm);
+        return wrapCreate_({ text: "Chỉ Admin mới đổi được User/Pass Basic Auth." }, actor.name, isDm);
       }
-      var num = Number(text.split(/\s+/)[1]);
-      var saved = setMaxUsers_(num);
-      var msgTxt = "Đã cập nhật giới hạn tối đa thành *" + saved + " đồng nghiệp*.";
+      var parts = rawText.split(/\s+/);
+      if (parts.length < 3) {
+        return handleCommand_(event, "AUTH", false, true, false);
+      }
+      var updated = updateSharedAuth_(parts[1], parts[2], true, "Chat Admin");
+      var okMsg = "Đã đổi Basic Auth thành `" + updated.username + "` / `" + updated.password + "` (điện thoại áp dụng & cắt phiên cũ sau ~4s).";
+      if (sendCleanMessage_(spaceName, actor.email, { text: okMsg }, actor.name, isDm, true)) {
+        return wrapSilentAck_("Đã đổi Basic Auth.");
+      }
+      return wrapCreate_({ text: okMsg }, actor.name, isDm);
+    }
+
+    if (lower.indexOf("pass ") === 0 || lower.indexOf("/pass ") === 0) {
+      if (!isAdmin) {
+        if (sendCleanMessage_(spaceName, actor.email, { text: "Chỉ Admin mới đổi được mật khẩu Proxy." }, actor.name, isDm, true)) {
+          return wrapSilentAck_("Đã tự dọn tin nhắn.");
+        }
+        return wrapCreate_({ text: "Chỉ Admin mới đổi được mật khẩu Proxy." }, actor.name, isDm);
+      }
+      var pParts = rawText.split(/\s+/);
+      var reqPass = pParts[1] || "";
+      var nextPass = (reqPass.toLowerCase() === "random" || reqPass.toLowerCase() === "rand")
+        ? generateRandomPass_()
+        : reqPass;
+      var upd = updateSharedAuth_(null, nextPass, true, "Chat Admin");
+      var pMsg = "Đã đổi mật khẩu Basic Auth: `" + upd.username + "` / `" + upd.password + "` (điện thoại cắt phiên cũ sau ~4s).";
+      if (sendCleanMessage_(spaceName, actor.email, { text: pMsg }, actor.name, isDm, true)) {
+        return wrapSilentAck_("Đã đổi mật khẩu.");
+      }
+      return wrapCreate_({ text: pMsg }, actor.name, isDm);
+    }
+
+    if (lower.indexOf("limit ") === 0 || lower.indexOf("/limit ") === 0) {
+      if (!isAdmin) {
+        if (sendCleanMessage_(spaceName, actor.email, { text: "Chỉ Admin mới đổi được giới hạn số máy." }, actor.name, isDm, true)) {
+          return wrapSilentAck_("Đã tự dọn tin nhắn.");
+        }
+        return wrapCreate_({ text: "Chỉ Admin mới đổi được giới hạn số máy." }, actor.name, isDm);
+      }
+      var num = Number(rawText.split(/\s+/)[1]);
+      var saved = setMaxDevices_(num);
+      var msgTxt = "Đã cập nhật giới hạn tối đa thành *" + saved + " máy đồng thời*.";
       if (sendCleanMessage_(spaceName, actor.email, { text: msgTxt }, actor.name, isDm, true)) {
         return wrapSilentAck_("Đã cập nhật giới hạn.");
       }
@@ -1173,10 +1107,10 @@ function onMessage(event) {
     }
 
     var cmd = "STATUS";
-    if (text === "ping" || text === "/ping") cmd = "PING";
-    else if (text === "start" || text === "/start" || text === "on" || text === "/on" || text === "bật" || text === "bat") cmd = "START";
-    else if (text === "off" || text === "/off" || text === "tắt" || text === "tat") cmd = "OFF";
-    else if (text === "user" || text === "/user" || text === "users" || text === "/users") cmd = "USERS";
+    if (lower === "ping" || lower === "/ping") cmd = "PING";
+    else if (lower === "start" || lower === "/start" || lower === "on" || lower === "/on" || lower === "bật" || lower === "bat") cmd = "START";
+    else if (lower === "off" || lower === "/off" || lower === "tắt" || lower === "tat") cmd = "OFF";
+    else if (lower === "user" || lower === "/user" || lower === "users" || lower === "/users") cmd = "USERS";
 
     return handleCommand_(event, cmd, false, true, true);
   } catch (err) {
@@ -1197,38 +1131,52 @@ function onRefreshPanel(event) {
   return handleCommand_(event, mode, true, false, false);
 }
 
-function onResetMyPass(event) {
+function onSaveBasicAuth(event) {
   try {
     var actor = extractActor_(event, false);
-    var auth = authorizeAndTrack_(actor);
-    if (!auth.allowed) {
-      return wrapUpdate_({ cardsV2: [{ cardId: "proxy_denied", card: { sections: [{ widgets: [{ textParagraph: { text: auth.error } }] }] } }] });
+    if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
+      return wrapUpdate_(buildPrivateCard_(false, "STATUS", "Chỉ Admin mới đổi được Basic Auth."));
     }
-    var newPass = generateProxyPass_();
-    var lock = LockService.getScriptLock();
-    lock.tryLock(3000);
-    var updatedRec = auth.userRecord;
-    try {
-      if (auth.isAdmin) {
-        var adm = getAdminProxyCred_();
-        adm.password = newPass;
-        saveAdminProxyCred_(adm);
-        updatedRec = adm;
-      } else {
-        var users = getTrackedUsers_();
-        if (users[actor.email]) {
-          users[actor.email].password = newPass;
-          saveTrackedUsers_(users);
-          updatedRec = users[actor.email];
-        }
-      }
-    } finally {
-      lock.releaseLock();
+    var newUser = extractFormInput_(event, "auth_user").trim();
+    var newPass = extractFormInput_(event, "auth_pass").trim();
+    if (!newUser || !newPass) {
+      return wrapUpdate_(buildPrivateCard_(true, "AUTH", "Username và Password không được để trống."));
     }
+    var saved = updateSharedAuth_(newUser, newPass, true, "Hub Bot");
     extendPanelExpiry_(extractClickedMessageName_(event));
-    return wrapUpdate_(buildPrivateCard_(auth.isAdmin, updatedRec, "STATUS", "Đã đổi mật khẩu mới: " + newPass + " (điện thoại cắt phiên cũ sau ~4 giây)."));
+    return wrapUpdate_(buildPrivateCard_(true, "AUTH", "Đã lưu: " + saved.username + " / " + saved.password + " (điện thoại đồng bộ & cắt phiên cũ sau ~4s)."));
   } catch (err) {
-    return wrapUpdate_(buildPrivateCard_(false, null, "STATUS", "Lỗi đổi mật khẩu: " + String(err)));
+    return wrapUpdate_(buildPrivateCard_(true, "AUTH", "Lỗi lưu Basic Auth: " + String(err)));
+  }
+}
+
+function onRandomBasicPass(event) {
+  try {
+    var actor = extractActor_(event, false);
+    if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
+      return wrapUpdate_(buildPrivateCard_(false, "STATUS", "Chỉ Admin mới đổi được mật khẩu."));
+    }
+    var returnMode = extractParam_(event, "returnMode") || "AUTH";
+    var saved = updateSharedAuth_(null, generateRandomPass_(), true, "Hub Bot");
+    extendPanelExpiry_(extractClickedMessageName_(event));
+    return wrapUpdate_(buildPrivateCard_(true, returnMode, "Đã đổi Pass mới: " + saved.username + " / " + saved.password + " — các máy cũ bị ngắt sau ~4s."));
+  } catch (err) {
+    return wrapUpdate_(buildPrivateCard_(true, "AUTH", "Lỗi đổi Pass: " + String(err)));
+  }
+}
+
+function onToggleRequireAuth(event) {
+  try {
+    var actor = extractActor_(event, false);
+    if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
+      return wrapUpdate_(buildPrivateCard_(false, "STATUS", "Chỉ Admin mới bật/tắt Auth 407."));
+    }
+    var cur = getSharedAuth_();
+    var saved = updateSharedAuth_(null, null, !cur.requireAuth, "Hub Bot");
+    extendPanelExpiry_(extractClickedMessageName_(event));
+    return wrapUpdate_(buildPrivateCard_(true, "AUTH", saved.requireAuth ? "Đã BẬT bắt buộc Basic Auth 407." : "Đã TẮT yêu cầu Basic Auth (mở tự do)."));
+  } catch (err) {
+    return wrapUpdate_(buildPrivateCard_(true, "AUTH", "Lỗi đổi trạng thái Auth: " + String(err)));
   }
 }
 
@@ -1236,63 +1184,78 @@ function onChangeLimit(event) {
   try {
     var actor = extractActor_(event, false);
     if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
-      return wrapUpdate_(buildPrivateCard_(false, null, "STATUS", "Chỉ Admin mới đổi được giới hạn slot."));
+      return wrapUpdate_(buildPrivateCard_(false, "STATUS", "Chỉ Admin mới đổi được giới hạn số máy."));
     }
     var delta = Number(extractParam_(event, "delta") || 0);
-    var nextLimit = setMaxUsers_(getMaxUsers_() + delta);
+    var nextLimit = setMaxDevices_(getMaxDevices_() + delta);
     extendPanelExpiry_(extractClickedMessageName_(event));
-    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Đã đổi giới hạn thành " + nextLimit + " đồng nghiệp."));
+    return wrapUpdate_(buildPrivateCard_(true, "USERS", "Đã đổi giới hạn thành " + nextLimit + " máy đồng thời."));
   } catch (err) {
-    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Lỗi đổi giới hạn: " + String(err)));
+    return wrapUpdate_(buildPrivateCard_(true, "USERS", "Lỗi đổi giới hạn: " + String(err)));
   }
 }
 
-function onKickUser(event) {
+function onBlockIp(event) {
   try {
     var actor = extractActor_(event, false);
     if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
-      return wrapUpdate_(buildPrivateCard_(false, null, "STATUS", "Chỉ Admin mới có quyền khóa."));
+      return wrapUpdate_(buildPrivateCard_(false, "STATUS", "Chỉ Admin mới có quyền chặn IP."));
     }
-    var target = extractParam_(event, "targetEmail").trim().toLowerCase();
-    var lock = LockService.getScriptLock();
-    lock.tryLock(3000);
-    try {
-      var users = getTrackedUsers_();
-      delete users[target];
-      saveTrackedUsers_(users);
-      var blocked = getBlockedUsers_();
-      blocked[target] = nowVn_();
-      saveBlockedUsers_(blocked);
-    } finally {
-      lock.releaseLock();
+    var targetIp = extractParam_(event, "targetIp").trim();
+    if (targetIp) {
+      var lock = LockService.getScriptLock();
+      lock.tryLock(3000);
+      try {
+        var blocked = getBlockedIps_();
+        blocked[targetIp] = nowVn_();
+        saveBlockedIps_(blocked);
+      } finally {
+        lock.releaseLock();
+      }
     }
     extendPanelExpiry_(extractClickedMessageName_(event));
-    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Đã khóa " + target + " — điện thoại tự ngắt mọi kết nối & chặn 407 sau ~4 giây."));
+    return wrapUpdate_(buildPrivateCard_(true, "USERS", "Đã chặn IP " + targetIp + " (điện thoại cắt kết nối sau ~4s)."));
   } catch (err) {
-    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Lỗi khóa: " + String(err)));
+    return wrapUpdate_(buildPrivateCard_(true, "USERS", "Lỗi chặn IP: " + String(err)));
   }
 }
 
-function onUnblockUser(event) {
+function onUnblockIp(event) {
   try {
     var actor = extractActor_(event, false);
     if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
-      return wrapUpdate_(buildPrivateCard_(false, null, "STATUS", "Chỉ Admin mới có quyền mở khóa."));
+      return wrapUpdate_(buildPrivateCard_(false, "STATUS", "Chỉ Admin mới có quyền bỏ chặn IP."));
     }
-    var target = extractParam_(event, "targetEmail").trim().toLowerCase();
-    var lock = LockService.getScriptLock();
-    lock.tryLock(3000);
-    try {
-      var blocked = getBlockedUsers_();
-      delete blocked[target];
-      saveBlockedUsers_(blocked);
-    } finally {
-      lock.releaseLock();
+    var targetIp = extractParam_(event, "targetIp").trim();
+    if (targetIp) {
+      var lock = LockService.getScriptLock();
+      lock.tryLock(3000);
+      try {
+        var blocked = getBlockedIps_();
+        delete blocked[targetIp];
+        saveBlockedIps_(blocked);
+      } finally {
+        lock.releaseLock();
+      }
     }
     extendPanelExpiry_(extractClickedMessageName_(event));
-    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Đã mở khóa cho " + target + " (họ gõ /status để nhận mật khẩu mới)."));
+    return wrapUpdate_(buildPrivateCard_(true, "USERS", "Đã bỏ chặn IP " + targetIp + "."));
   } catch (err) {
-    return wrapUpdate_(buildPrivateCard_(true, getAdminProxyCred_(), "USERS", "Lỗi mở khóa: " + String(err)));
+    return wrapUpdate_(buildPrivateCard_(true, "USERS", "Lỗi bỏ chặn IP: " + String(err)));
+  }
+}
+
+function onClearHistory(event) {
+  try {
+    var actor = extractActor_(event, false);
+    if (actor.email !== CONFIG_.ADMIN_EMAIL.toLowerCase()) {
+      return wrapUpdate_(buildPrivateCard_(false, "STATUS", "Chỉ Admin mới xóa được lịch sử."));
+    }
+    clearDeviceHistory_();
+    extendPanelExpiry_(extractClickedMessageName_(event));
+    return wrapUpdate_(buildPrivateCard_(true, "USERS", "Đã dọn lịch sử các máy cũ."));
+  } catch (err) {
+    return wrapUpdate_(buildPrivateCard_(true, "USERS", "Lỗi dọn lịch sử: " + String(err)));
   }
 }
 
@@ -1308,7 +1271,23 @@ function onDismissPrivate(event) {
   });
 }
 
-// ===== ENDPOINT WEB APP (CHI DONG BO VOI APP ANDROID PROXY SERVER) =====
+// ===== ENDPOINT WEB APP (DONG BO 2 CHIEU VOI APP ANDROID PROXY SERVER) =====
+
+function buildPhoneSyncResponse_(report) {
+  var auth = getSharedAuth_();
+  var blockedObj = getBlockedIps_();
+  return {
+    ok: true,
+    desiredState: getDesiredState_(),
+    requireAuth: auth.requireAuth,
+    authUser: auth.username,
+    authPass: auth.password,
+    authVersion: auth.version,
+    maxDevices: getMaxDevices_(),
+    blockedIps: Object.keys(blockedObj),
+    report: report || getDeviceReport_()
+  };
+}
 
 function doGet(e) {
   var params = (e && e.parameter) ? e.parameter : {};
@@ -1317,6 +1296,15 @@ function doGet(e) {
   if (params.setDesired === "ON" || params.setDesired === "OFF") {
     setDesiredState_(params.setDesired);
   }
+
+  // Admin cap nhat User/Pass truc tiep tu App Android -> dong bo nguoc len Bot
+  if (action === "update_auth" || params.setAuthUser || params.setAuthPass) {
+    var reqParam = params.setRequireAuth;
+    var reqBool = (reqParam === "1" || reqParam === "true") ? true
+      : ((reqParam === "0" || reqParam === "false") ? false : undefined);
+    updateSharedAuth_(params.setAuthUser || null, params.setAuthPass || null, reqBool, "App Android");
+  }
+
   var report = getDeviceReport_();
   if (action === "sync" || action === "report" || params.ip !== undefined) {
     report = setDeviceReport_({
@@ -1327,19 +1315,11 @@ function doGet(e) {
     });
   }
   if (params.clients !== undefined) {
-    parseAndSaveActiveClients_(params.clients);
+    saveLiveDevicesFromPhone_(params.clients);
   }
 
-  var creds = buildAllowedCredentialsForPhone_();
   return ContentService
-    .createTextOutput(JSON.stringify({
-      ok: true,
-      desiredState: getDesiredState_(),
-      requireAuth: Boolean(CONFIG_.REQUIRE_PROXY_AUTH),
-      maxUsers: getMaxUsers_(),
-      credentials: creds,
-      report: report
-    }))
+    .createTextOutput(JSON.stringify(buildPhoneSyncResponse_(report)))
     .setMimeType(ContentService.MimeType.JSON);
 }
 
@@ -1349,21 +1329,18 @@ function doPost(e) {
     if (body.desiredState === "ON" || body.desiredState === "OFF") {
       setDesiredState_(body.desiredState);
     }
+    if (body.setAuthUser || body.setAuthPass || body.action === "update_auth") {
+      var reqBool = (typeof body.setRequireAuth === "boolean") ? body.setRequireAuth : undefined;
+      updateSharedAuth_(body.setAuthUser || null, body.setAuthPass || null, reqBool, "App Android");
+    }
     if (body.type === "report" || body.ip !== undefined) {
       setDeviceReport_(body);
     }
     if (body.clients !== undefined) {
-      parseAndSaveActiveClients_(body.clients);
+      saveLiveDevicesFromPhone_(body.clients);
     }
     return ContentService
-      .createTextOutput(JSON.stringify({
-        ok: true,
-        desiredState: getDesiredState_(),
-        requireAuth: Boolean(CONFIG_.REQUIRE_PROXY_AUTH),
-        maxUsers: getMaxUsers_(),
-        credentials: buildAllowedCredentialsForPhone_(),
-        report: getDeviceReport_()
-      }))
+      .createTextOutput(JSON.stringify(buildPhoneSyncResponse_(getDeviceReport_())))
       .setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService
@@ -1372,17 +1349,11 @@ function doPost(e) {
   }
 }
 
-// ===== 3 HAM KIEM TRA & KICH HOAT TRONG APPS SCRIPT =====
+// ===== 2 HAM KIEM TRA & BAT AUTO-CLEAN TRONG APPS SCRIPT =====
 
 function testServiceAccount() {
   var token = getChatBotToken_();
   Logger.log(token ? ("TOKEN OK (do dai " + token.length + ")") : "LOI: Chua co SA_JSON hoac key sai");
-}
-
-function testSpaceMembers() {
-  var info = fetchSpaceMembers_(true);
-  Logger.log("SPACE: " + info.spaceName + " | OK=" + info.ok + " | Count=" + info.members.length + (info.error ? (" | ERR=" + info.error) : ""));
-  Logger.log(JSON.stringify(info.members));
 }
 
 function setupAutoCleanTrigger() {

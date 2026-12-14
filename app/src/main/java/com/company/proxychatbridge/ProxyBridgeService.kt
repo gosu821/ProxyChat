@@ -25,8 +25,11 @@ import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -56,7 +59,9 @@ class ProxyBridgeService : Service() {
         const val KEY_ONLY_MATCH_PREFIX = "only_match_prefix"
         const val KEY_AUTO_START_ON_MATCH = "auto_start_on_match"
         const val KEY_REQUIRE_AUTH = "require_auth"
-        const val KEY_CACHED_CREDS = "cached_creds_json"
+        const val KEY_AUTH_USER = "shared_auth_user"
+        const val KEY_AUTH_PASS = "shared_auth_pass"
+        const val KEY_MAX_DEVICES = "max_devices"
 
         const val KEY_STATUS_RUNNING = "status_running"
         const val KEY_STATUS_IP = "status_ip"
@@ -64,13 +69,15 @@ class ProxyBridgeService : Service() {
         const val KEY_STATUS_ERROR = "status_error"
         const val KEY_STATUS_WAITING = "status_waiting"
         const val KEY_STATUS_ACTIVE_SUMMARY = "status_active_summary"
-        const val KEY_STATUS_CREDS_COUNT = "status_creds_count"
 
         const val DEFAULT_IP_PREFIX = "10.23x"
+        const val DEFAULT_AUTH_USER = "foxconn"
+        const val DEFAULT_AUTH_PASS = "fox2026"
 
         const val ACTION_START_BRIDGE = "com.company.proxychatbridge.START_BRIDGE"
         const val ACTION_STOP_BRIDGE = "com.company.proxychatbridge.STOP_BRIDGE"
         const val ACTION_SYNC_NOW = "com.company.proxychatbridge.SYNC_NOW"
+        const val ACTION_UPDATE_AUTH = "com.company.proxychatbridge.UPDATE_AUTH"
 
         const val EXTRA_WEBHOOK_URL = "extra_webhook_url"
         const val EXTRA_PORT = "extra_port"
@@ -79,6 +86,8 @@ class ProxyBridgeService : Service() {
         const val EXTRA_ONLY_MATCH_PREFIX = "extra_only_match_prefix"
         const val EXTRA_AUTO_START_ON_MATCH = "extra_auto_start_on_match"
         const val EXTRA_REQUIRE_AUTH = "extra_require_auth"
+        const val EXTRA_AUTH_USER = "extra_auth_user"
+        const val EXTRA_AUTH_PASS = "extra_auth_pass"
 
         private const val CHANNEL_ID = "proxy_bridge_channel"
         private const val NOTIF_ID = 1001
@@ -120,15 +129,16 @@ class ProxyBridgeService : Service() {
         }
     }
 
-    private data class ClientActivity(
-        val username: String,
-        @Volatile var lastClientIp: String,
+    private data class DeviceActivity(
+        val clientIp: String,
+        @Volatile var hostname: String,
         @Volatile var lastActiveMs: Long,
         val activeConns: AtomicInteger = AtomicInteger(0)
     )
 
     private val clientPool = Executors.newCachedThreadPool()
     private val syncExecutor = Executors.newSingleThreadExecutor()
+    private val dnsExecutor = Executors.newFixedThreadPool(2)
     private var pollScheduler: ScheduledExecutorService? = null
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
@@ -138,12 +148,15 @@ class ProxyBridgeService : Service() {
     private val proxyRunning = AtomicBoolean(false)
     private val inOfficeNetwork = AtomicBoolean(false)
 
-    // username (lowercase, khong gom @domain) -> password
-    private val allowedCreds = ConcurrentHashMap<String, String>()
-    // username -> tap hop cac socket (client + remote) dang mo de cat tuc thi khi bi Khoa/Doi Pass
-    private val activeSockets = ConcurrentHashMap<String, MutableSet<Socket>>()
-    // username -> trang thai luu luong thuc te
-    private val clientStats = ConcurrentHashMap<String, ClientActivity>()
+    // clientIp -> tap hop socket dang mo de cat tuc thi khi doi Pass hoac chan IP
+    private val activeSocketsByIp = ConcurrentHashMap<String, MutableSet<Socket>>()
+    // clientIp -> trang thai ket noi + ten may
+    private val deviceStats = ConcurrentHashMap<String, DeviceActivity>()
+    // clientIp -> ten may da giai ma (tranh tra DNS/NetBIOS lap lai)
+    private val hostnameCache = ConcurrentHashMap<String, String>()
+    private val hostnameInFlight = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    // Danh sach IP bi Admin chan tren Bot
+    private val blockedIps = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     @Volatile private var webhookUrl: String = ""
     @Volatile private var proxyPort: Int = 8080
@@ -152,6 +165,9 @@ class ProxyBridgeService : Service() {
     @Volatile private var onlyMatchPrefix: Boolean = true
     @Volatile private var autoStartOnMatch: Boolean = true
     @Volatile private var requireAuth: Boolean = true
+    @Volatile private var authUser: String = DEFAULT_AUTH_USER
+    @Volatile private var authPass: String = DEFAULT_AUTH_PASS
+    @Volatile private var maxDevices: Int = 5
     @Volatile private var cachedWifiIps: List<String> = emptyList()
     @Volatile private var lastPushedIp: String = ""
 
@@ -160,7 +176,6 @@ class ProxyBridgeService : Service() {
         createNotificationChannel()
         acquireWakeLock()
         loadSavedConfig()
-        loadCachedCredentials()
         registerNetworkWatcher()
     }
 
@@ -173,77 +188,80 @@ class ProxyBridgeService : Service() {
         onlyMatchPrefix = prefs.getBoolean(KEY_ONLY_MATCH_PREFIX, true)
         autoStartOnMatch = prefs.getBoolean(KEY_AUTO_START_ON_MATCH, true)
         requireAuth = prefs.getBoolean(KEY_REQUIRE_AUTH, true)
+        authUser = prefs.getString(KEY_AUTH_USER, DEFAULT_AUTH_USER)?.trim().orEmpty().ifEmpty { DEFAULT_AUTH_USER }
+        authPass = prefs.getString(KEY_AUTH_PASS, DEFAULT_AUTH_PASS)?.trim().orEmpty().ifEmpty { DEFAULT_AUTH_PASS }
+        maxDevices = prefs.getInt(KEY_MAX_DEVICES, 5)
     }
 
-    private fun loadCachedCredentials() {
-        val raw = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_CACHED_CREDS, "") ?: ""
-        if (raw.isBlank()) return
-        try {
-            val arr = JSONArray(raw)
-            val parsed = HashMap<String, String>()
+    private fun applySyncedAuthAndPolicy(json: JSONObject) {
+        val nextUser = json.optString("authUser", "").trim()
+        val nextPass = json.optString("authPass", "").trim()
+        val hasReq = json.has("requireAuth")
+        val nextReq = if (hasReq) json.optBoolean("requireAuth", requireAuth) else requireAuth
+        val nextMax = json.optInt("maxDevices", maxDevices)
+
+        var credsChanged = false
+        if (nextUser.isNotEmpty() && !nextUser.equals(authUser, ignoreCase = true)) {
+            authUser = nextUser
+            credsChanged = true
+        }
+        if (nextPass.isNotEmpty() && nextPass != authPass) {
+            authPass = nextPass
+            credsChanged = true
+        }
+        if (hasReq && nextReq != requireAuth) {
+            val turnedOn = nextReq && !requireAuth
+            requireAuth = nextReq
+            if (turnedOn) credsChanged = true
+        }
+        if (nextMax > 0) {
+            maxDevices = nextMax
+        }
+
+        val nextBlocked = HashSet<String>()
+        val arr: JSONArray? = json.optJSONArray("blockedIps")
+        if (arr != null) {
             for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val u = obj.optString("u", "").trim().lowercase(Locale.US)
-                val p = obj.optString("p", "").trim()
-                if (u.isNotEmpty() && p.isNotEmpty()) {
-                    parsed[u] = p
-                }
-            }
-            if (parsed.isNotEmpty()) {
-                allowedCreds.clear()
-                allowedCreds.putAll(parsed)
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun applySyncedCredentials(arr: JSONArray) {
-        val nextMap = HashMap<String, String>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val u = obj.optString("u", "").trim().lowercase(Locale.US)
-            val p = obj.optString("p", "").trim()
-            if (u.isNotEmpty() && p.isNotEmpty()) {
-                nextMap[u] = p
+                val ip = arr.optString(i, "").trim()
+                if (ip.isNotEmpty()) nextBlocked.add(ip)
             }
         }
-
-        // Tim cac user bi xoa, bi khoa hoac vua doi mat khau -> cat socket ngay lap tuc
-        val revokedUsers = mutableListOf<String>()
-        for ((oldUser, oldPass) in allowedCreds) {
-            val newPass = nextMap[oldUser]
-            if (newPass == null || !newPass.equals(oldPass, ignoreCase = true)) {
-                revokedUsers.add(oldUser)
-            }
-        }
-
-        allowedCreds.clear()
-        allowedCreds.putAll(nextMap)
+        val newlyBlocked = nextBlocked.filter { !blockedIps.contains(it) }
+        blockedIps.clear()
+        blockedIps.addAll(nextBlocked)
 
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .putString(KEY_CACHED_CREDS, arr.toString())
-            .putInt(KEY_STATUS_CREDS_COUNT, nextMap.size)
+            .putString(KEY_AUTH_USER, authUser)
+            .putString(KEY_AUTH_PASS, authPass)
+            .putBoolean(KEY_REQUIRE_AUTH, requireAuth)
+            .putInt(KEY_MAX_DEVICES, maxDevices)
             .apply()
 
-        for (revoked in revokedUsers) {
-            disconnectUserSockets(revoked)
-            clientStats.remove(revoked)
+        if (credsChanged) {
+            // Doi User/Pass hoac vua bat Auth -> ngat toan bo ket noi cu ngay lap tuc
+            disconnectAllSockets()
+            deviceStats.clear()
+        } else {
+            for (bip in newlyBlocked) {
+                disconnectIpSockets(bip)
+                deviceStats.remove(bip)
+            }
         }
     }
 
-    private fun registerSocket(username: String, socket: Socket) {
-        val set = activeSockets.computeIfAbsent(username) {
+    private fun registerSocket(clientIp: String, socket: Socket) {
+        val set = activeSocketsByIp.computeIfAbsent(clientIp) {
             Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
         }
         set.add(socket)
     }
 
-    private fun unregisterSocket(username: String, socket: Socket) {
-        activeSockets[username]?.remove(socket)
+    private fun unregisterSocket(clientIp: String, socket: Socket) {
+        activeSocketsByIp[clientIp]?.remove(socket)
     }
 
-    private fun disconnectUserSockets(username: String) {
-        val set = activeSockets.remove(username) ?: return
+    private fun disconnectIpSockets(clientIp: String) {
+        val set = activeSocketsByIp.remove(clientIp) ?: return
         for (sock in set) {
             try {
                 sock.close()
@@ -253,50 +271,156 @@ class ProxyBridgeService : Service() {
     }
 
     private fun disconnectAllSockets() {
-        val users = activeSockets.keys.toList()
-        for (u in users) {
-            disconnectUserSockets(u)
+        val ips = activeSocketsByIp.keys.toList()
+        for (ip in ips) {
+            disconnectIpSockets(ip)
         }
     }
 
-    private fun recordClientConnect(username: String, clientIp: String): ClientActivity {
-        val now = System.currentTimeMillis()
-        val act = clientStats.computeIfAbsent(username) {
-            ClientActivity(username = username, lastClientIp = clientIp, lastActiveMs = now)
+    private fun resolveHostnameAsync(clientIp: String) {
+        if (clientIp.isBlank() || hostnameCache.containsKey(clientIp)) return
+        if (!hostnameInFlight.add(clientIp)) return
+        dnsExecutor.execute {
+            try {
+                var resolved = ""
+                // 1. Thu Reverse DNS (PTR record trong mang cong ty)
+                try {
+                    val addr = InetAddress.getByName(clientIp)
+                    val canon = addr.canonicalHostName?.trim().orEmpty()
+                    val host = addr.hostName?.trim().orEmpty()
+                    val pick = when {
+                        canon.isNotEmpty() && canon != clientIp -> canon
+                        host.isNotEmpty() && host != clientIp -> host
+                        else -> ""
+                    }
+                    if (pick.isNotEmpty()) {
+                        resolved = pick.substringBefore(".")
+                    }
+                } catch (_: Exception) {
+                }
+
+                // 2. Neu DNS khong co PTR, thu hoi ten may Windows qua NetBIOS NBSTAT (UDP 137)
+                if (resolved.isEmpty()) {
+                    resolved = queryNetBiosName(clientIp)
+                }
+
+                val clean = resolved.replace("|", "").replace(",", "").trim().take(32)
+                hostnameCache[clientIp] = clean
+                if (clean.isNotEmpty()) {
+                    deviceStats[clientIp]?.hostname = clean
+                }
+            } finally {
+                hostnameInFlight.remove(clientIp)
+            }
         }
-        if (clientIp.isNotBlank()) act.lastClientIp = clientIp
+    }
+
+    private fun queryNetBiosName(ip: String): String {
+        var ds: DatagramSocket? = null
+        return try {
+            val pkt = ByteArray(50)
+            pkt[0] = 0x13
+            pkt[1] = 0x37
+            pkt[4] = 0x00
+            pkt[5] = 0x01
+            pkt[12] = 0x20
+            val encoded = ("CK" + "AA".repeat(15)).toByteArray(Charsets.US_ASCII)
+            System.arraycopy(encoded, 0, pkt, 13, 32)
+            pkt[45] = 0x00
+            pkt[46] = 0x00
+            pkt[47] = 0x21
+            pkt[48] = 0x00
+            pkt[49] = 0x01
+
+            ds = DatagramSocket()
+            ds.soTimeout = 700
+            val target = InetAddress.getByName(ip)
+            ds.send(DatagramPacket(pkt, pkt.size, target, 137))
+
+            val buf = ByteArray(1024)
+            val resp = DatagramPacket(buf, buf.size)
+            ds.receive(resp)
+            val len = resp.length
+            if (len < 57) return ""
+
+            val numNames = buf[56].toInt() and 0xFF
+            var offset = 57
+            var fallback = ""
+            for (i in 0 until numNames) {
+                if (offset + 18 > len) break
+                val rawName = String(buf, offset, 15, Charsets.US_ASCII).trim()
+                val suffix = buf[offset + 15].toInt() and 0xFF
+                val flags = ((buf[offset + 16].toInt() and 0xFF) shl 8) or (buf[offset + 17].toInt() and 0xFF)
+                val isGroup = (flags and 0x8000) != 0
+                if (rawName.isNotEmpty() && !isGroup) {
+                    if (suffix == 0x00) return rawName
+                    if (fallback.isEmpty()) fallback = rawName
+                }
+                offset += 18
+            }
+            fallback
+        } catch (_: Exception) {
+            ""
+        } finally {
+            try { ds?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun countCurrentlyActiveIps(): Int {
+        val now = System.currentTimeMillis()
+        var count = 0
+        for ((_, act) in deviceStats) {
+            if (act.activeConns.get() > 0 || (now - act.lastActiveMs) <= ACTIVE_CLIENT_TTL_MS) {
+                count++
+            }
+        }
+        return count
+    }
+
+    private fun recordDeviceConnect(clientIp: String): DeviceActivity {
+        val now = System.currentTimeMillis()
+        val cachedHost = hostnameCache[clientIp] ?: ""
+        val act = deviceStats.computeIfAbsent(clientIp) {
+            DeviceActivity(clientIp = clientIp, hostname = cachedHost, lastActiveMs = now)
+        }
+        if (cachedHost.isNotEmpty() && act.hostname.isEmpty()) {
+            act.hostname = cachedHost
+        }
         act.lastActiveMs = now
         act.activeConns.incrementAndGet()
+        resolveHostnameAsync(clientIp)
         return act
     }
 
-    private fun recordClientDisconnect(act: ClientActivity?) {
+    private fun recordDeviceDisconnect(act: DeviceActivity?) {
         if (act == null) return
         val left = act.activeConns.decrementAndGet()
         if (left < 0) act.activeConns.set(0)
         act.lastActiveMs = System.currentTimeMillis()
     }
 
-    private fun buildActiveClientsParam(): String {
+    private fun buildActiveDevicesParam(): String {
         val now = System.currentTimeMillis()
         val items = mutableListOf<String>()
         val uiLines = mutableListOf<String>()
 
-        for ((uname, act) in clientStats) {
+        for ((ip, act) in deviceStats) {
             val conns = act.activeConns.get().coerceAtLeast(0)
             val idleMs = (now - act.lastActiveMs).coerceAtLeast(0L)
             if (conns > 0 || idleMs <= ACTIVE_CLIENT_TTL_MS) {
                 val idleSec = idleMs / 1000L
-                val safeIp = act.lastClientIp.replace("|", "").replace(",", "")
-                items.add("$uname|$safeIp|$conns|$idleSec")
-                uiLines.add("$uname ($safeIp • $conns luồng)")
+                val safeIp = ip.replace("|", "").replace(",", "")
+                val safeHost = act.hostname.replace("|", "").replace(",", "")
+                items.add("$safeIp|$safeHost|$conns|$idleSec")
+                val label = if (safeHost.isNotEmpty() && safeHost != safeIp) "$safeHost ($safeIp)" else safeIp
+                uiLines.add("$label • $conns luồng")
             } else {
-                clientStats.remove(uname)
+                deviceStats.remove(ip)
             }
         }
 
         val summary = if (uiLines.isEmpty()) {
-            "Chưa có máy nào đang chạy"
+            "Chưa có máy nào đang đăng nhập"
         } else {
             uiLines.joinToString("\n")
         }
@@ -350,8 +474,31 @@ class ProxyBridgeService : Service() {
         if (intent?.hasExtra(EXTRA_AUTO_START_ON_MATCH) == true) {
             autoStartOnMatch = intent.getBooleanExtra(EXTRA_AUTO_START_ON_MATCH, true)
         }
-        if (intent?.hasExtra(EXTRA_REQUIRE_AUTH) == true) {
-            requireAuth = intent.getBooleanExtra(EXTRA_REQUIRE_AUTH, true)
+
+        if (action == ACTION_UPDATE_AUTH) {
+            val newU = intent?.getStringExtra(EXTRA_AUTH_USER)?.trim().orEmpty()
+            val newP = intent?.getStringExtra(EXTRA_AUTH_PASS)?.trim().orEmpty()
+            val newReq = intent?.getBooleanExtra(EXTRA_REQUIRE_AUTH, requireAuth) ?: requireAuth
+            if (newU.isNotEmpty()) authUser = newU
+            if (newP.isNotEmpty()) authPass = newP
+            requireAuth = newReq
+            disconnectAllSockets()
+            deviceStats.clear()
+            startAsForeground("Proxy ${if (proxyRunning.get()) "ĐANG BẬT" else "ĐANG CHỜ"} | Cổng $proxyPort")
+            syncExecutor.execute {
+                try {
+                    pushAuthUpdateToAppsScript(webhookUrl, authUser, authPass, requireAuth)
+                } catch (e: Exception) {
+                    saveRuntimeStatus(
+                        running = proxyRunning.get(),
+                        waiting = !proxyRunning.get(),
+                        ip = getTargetIpv4(),
+                        syncMsg = "Lỗi cập nhật User/Pass lúc ${nowTime()}",
+                        errorMsg = e.message ?: "Network error"
+                    )
+                }
+            }
+            return START_STICKY
         }
 
         startAsForeground("Đang theo dõi mạng ${ipPrefix.ifEmpty { "Wi-Fi" }} | Cổng $proxyPort")
@@ -402,6 +549,36 @@ class ProxyBridgeService : Service() {
         }
 
         return START_STICKY
+    }
+
+    private fun pushAuthUpdateToAppsScript(baseUrl: String, user: String, pass: String, reqAuth: Boolean) {
+        if (baseUrl.isBlank()) return
+        val ip = getTargetIpv4()
+        val ssid = getWifiSsid()
+        val running = if (proxyRunning.get() && ip.isNotEmpty()) "1" else "0"
+        val sep = if (baseUrl.contains("?")) "&" else "?"
+        val sb = StringBuilder(baseUrl)
+        sb.append(sep)
+        sb.append("action=update_auth")
+        sb.append("&setAuthUser=").append(URLEncoder.encode(user, "UTF-8"))
+        sb.append("&setAuthPass=").append(URLEncoder.encode(pass, "UTF-8"))
+        sb.append("&setRequireAuth=").append(if (reqAuth) "1" else "0")
+        if (ip.isNotEmpty()) {
+            sb.append("&ip=").append(URLEncoder.encode(ip, "UTF-8"))
+            sb.append("&port=").append(proxyPort)
+            sb.append("&ssid=").append(URLEncoder.encode(ssid, "UTF-8"))
+            sb.append("&running=").append(running)
+        }
+        val responseText = httpGetWithRedirect(sb.toString())
+        val json = JSONObject(responseText)
+        applySyncedAuthAndPolicy(json)
+        saveRuntimeStatus(
+            running = proxyRunning.get(),
+            waiting = !proxyRunning.get() && ip.isEmpty(),
+            ip = ip,
+            syncMsg = "Đã đẩy Basic Auth ($authUser / $authPass) lên Google Chat lúc ${nowTime()}",
+            errorMsg = ""
+        )
     }
 
     private fun registerNetworkWatcher() {
@@ -534,7 +711,7 @@ class ProxyBridgeService : Service() {
             }
 
             if (ipChanged && proxyRunning.get()) {
-                updateNotification("Proxy ĐANG BẬT tại $targetIp:$proxyPort (Auth 407)")
+                updateNotification("Proxy ĐANG BẬT tại $targetIp:$proxyPort (Basic Auth)")
             }
 
             if (webhookUrl.isNotBlank()) {
@@ -595,7 +772,7 @@ class ProxyBridgeService : Service() {
             serverSocket = sock
             proxyRunning.set(true)
             val ip = knownIp.ifBlank { getTargetIpv4() }
-            val authTag = if (requireAuth) " (Auth 407)" else ""
+            val authTag = if (requireAuth) " (Basic Auth)" else ""
             updateNotification("Proxy ĐANG BẬT tại $ip:$proxyPort$authTag")
             saveRuntimeStatus(
                 running = true,
@@ -640,7 +817,7 @@ class ProxyBridgeService : Service() {
         }
         serverSocket = null
         disconnectAllSockets()
-        clientStats.clear()
+        deviceStats.clear()
         if (updateUi) {
             val ip = getTargetIpv4()
             updateNotification("Proxy ĐANG TẮT (Đang chờ lệnh từ Google Chat)")
@@ -654,10 +831,8 @@ class ProxyBridgeService : Service() {
         }
     }
 
-    private fun verifyProxyAuthorization(lines: List<String>): String? {
-        if (!requireAuth) {
-            return "guest"
-        }
+    private fun verifyBasicAuth(lines: List<String>): Boolean {
+        if (!requireAuth) return true
         var authHeader: String? = null
         for (i in 1 until lines.size) {
             val line = lines[i]
@@ -667,29 +842,25 @@ class ProxyBridgeService : Service() {
             }
         }
         if (authHeader.isNullOrBlank() || !authHeader.lowercase(Locale.US).startsWith("basic ")) {
-            return null
+            return false
         }
-
         return try {
             val b64 = authHeader.substring(6).trim()
             val decoded = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
             val colon = decoded.indexOf(':')
-            if (colon <= 0) return null
-            val rawUser = decoded.substring(0, colon).trim().lowercase(Locale.US)
-            val normUser = rawUser.substringBefore("@")
-            val rawPass = decoded.substring(colon + 1).trim()
-            val expectedPass = allowedCreds[normUser] ?: return null
-            if (rawPass.equals(expectedPass, ignoreCase = true)) normUser else null
+            if (colon <= 0) return false
+            val u = decoded.substring(0, colon).trim()
+            val p = decoded.substring(colon + 1)
+            u.equals(authUser, ignoreCase = true) && p == authPass
         } catch (_: Exception) {
-            null
+            false
         }
     }
 
-    private fun sendProxyAuthRequired(outStream: OutputStream) {
-        val body = "Proxy Authentication Required. Hay go /status tren Google Chat de lay Username & Password.\n"
-        val bodyBytes = body.toByteArray(Charsets.UTF_8)
-        val resp = "HTTP/1.1 407 Proxy Authentication Required\r\n" +
-            "Proxy-Authenticate: Basic realm=\"Foxconn Proxy\"\r\n" +
+    private fun sendHttpError(outStream: OutputStream, statusLine: String, bodyText: String, extraHeaders: String = "") {
+        val bodyBytes = bodyText.toByteArray(Charsets.UTF_8)
+        val resp = "HTTP/1.1 $statusLine\r\n" +
+            extraHeaders +
             "Content-Type: text/plain; charset=utf-8\r\n" +
             "Content-Length: ${bodyBytes.size}\r\n" +
             "Proxy-Connection: close\r\n" +
@@ -701,12 +872,20 @@ class ProxyBridgeService : Service() {
 
     private fun handleClient(client: Socket) {
         var remote: Socket? = null
-        var authedUser: String? = null
-        var activity: ClientActivity? = null
+        val clientIp = client.inetAddress?.hostAddress ?: ""
+        var registered = false
+        var activity: DeviceActivity? = null
         try {
             client.soTimeout = 15000
             val inStream = BufferedInputStream(client.getInputStream())
             val outStream = BufferedOutputStream(client.getOutputStream())
+
+            // 1. Kiem tra IP bi Admin chan
+            if (clientIp.isNotEmpty() && blockedIps.contains(clientIp)) {
+                sendHttpError(outStream, "403 Forbidden", "IP cua ban ($clientIp) da bi Admin chan.\n")
+                client.close()
+                return
+            }
 
             val headerBytes = readHeaders(inStream)
             if (headerBytes.isEmpty()) {
@@ -722,17 +901,36 @@ class ProxyBridgeService : Service() {
                 return
             }
 
-            // Kiem tra xac thuc HTTP Proxy Basic Auth (407)
-            authedUser = verifyProxyAuthorization(lines)
-            if (authedUser == null) {
-                sendProxyAuthRequired(outStream)
+            // 2. Kiem tra Basic Auth (HTTP 407)
+            if (!verifyBasicAuth(lines)) {
+                sendHttpError(
+                    outStream,
+                    "407 Proxy Authentication Required",
+                    "Proxy Authentication Required. Go /status tren Google Chat de lay User/Pass.\n",
+                    "Proxy-Authenticate: Basic realm=\"Foxconn Proxy\"\r\n"
+                )
                 client.close()
                 return
             }
 
-            val clientIp = client.inetAddress?.hostAddress ?: ""
-            registerSocket(authedUser, client)
-            activity = recordClientConnect(authedUser, clientIp)
+            // 3. Kiem tra gioi han so may ket noi dong thoi
+            if (clientIp.isNotEmpty() && maxDevices > 0 && !deviceStats.containsKey(clientIp)) {
+                if (countCurrentlyActiveIps() >= maxDevices) {
+                    sendHttpError(
+                        outStream,
+                        "429 Too Many Requests",
+                        "Da du gioi han $maxDevices may ket noi dong thoi.\n"
+                    )
+                    client.close()
+                    return
+                }
+            }
+
+            if (clientIp.isNotEmpty()) {
+                registerSocket(clientIp, client)
+                registered = true
+                activity = recordDeviceConnect(clientIp)
+            }
 
             val method = reqParts[0].uppercase(Locale.US)
             val target = reqParts[1]
@@ -746,7 +944,7 @@ class ProxyBridgeService : Service() {
                 remote = Socket()
                 remote.connect(InetSocketAddress(host, port), 10000)
                 remote.soTimeout = 30000
-                registerSocket(authedUser, remote)
+                if (clientIp.isNotEmpty()) registerSocket(clientIp, remote)
 
                 outStream.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 outStream.flush()
@@ -761,7 +959,7 @@ class ProxyBridgeService : Service() {
                 remote = Socket()
                 remote.connect(InetSocketAddress(host, port), 10000)
                 remote.soTimeout = 30000
-                registerSocket(authedUser, remote)
+                if (clientIp.isNotEmpty()) registerSocket(clientIp, remote)
 
                 val rebuilt = StringBuilder()
                 rebuilt.append("$method $path $version\r\n")
@@ -785,11 +983,11 @@ class ProxyBridgeService : Service() {
             }
         } catch (_: Exception) {
         } finally {
-            if (authedUser != null) {
-                unregisterSocket(authedUser, client)
-                if (remote != null) unregisterSocket(authedUser, remote)
+            if (registered && clientIp.isNotEmpty()) {
+                unregisterSocket(clientIp, client)
+                if (remote != null) unregisterSocket(clientIp, remote)
             }
-            recordClientDisconnect(activity)
+            recordDeviceDisconnect(activity)
             try { client.close() } catch (_: Exception) {}
             try { remote?.close() } catch (_: Exception) {}
         }
@@ -820,7 +1018,7 @@ class ProxyBridgeService : Service() {
         cOut: OutputStream,
         rIn: InputStream,
         rOut: OutputStream,
-        activity: ClientActivity?
+        activity: DeviceActivity?
     ) {
         val t1 = Thread {
             copyStream(cIn, rOut, activity)
@@ -835,7 +1033,7 @@ class ProxyBridgeService : Service() {
         }
     }
 
-    private fun copyStream(src: InputStream, dst: OutputStream, activity: ClientActivity?) {
+    private fun copyStream(src: InputStream, dst: OutputStream, activity: DeviceActivity?) {
         val buf = ByteArray(16384)
         var lastTouch = 0L
         try {
@@ -867,7 +1065,7 @@ class ProxyBridgeService : Service() {
         val ip = forcedIp ?: getTargetIpv4()
         val ssid = forcedSsid ?: getWifiSsid()
         val running = if (proxyRunning.get() && ip.isNotEmpty()) "1" else "0"
-        val clientsParam = if (proxyRunning.get() && ip.isNotEmpty()) buildActiveClientsParam() else ""
+        val clientsParam = if (proxyRunning.get() && ip.isNotEmpty()) buildActiveDevicesParam() else ""
 
         val sep = if (baseUrl.contains("?")) "&" else "?"
         val sb = StringBuilder(baseUrl)
@@ -885,14 +1083,10 @@ class ProxyBridgeService : Service() {
         val responseText = httpGetWithRedirect(sb.toString())
         val json = JSONObject(responseText)
         val desired = json.optString("desiredState", "")
-
-        val credsArr = json.optJSONArray("credentials")
-        if (credsArr != null) {
-            applySyncedCredentials(credsArr)
-        }
+        applySyncedAuthAndPolicy(json)
 
         if (ip.isNotEmpty()) {
-            val authInfo = if (requireAuth) " • Auth: ${allowedCreds.size} TK" else " • Không Auth"
+            val authInfo = if (requireAuth) " • Auth: $authUser" else " • Không Auth"
             saveRuntimeStatus(
                 running = proxyRunning.get(),
                 waiting = false,
@@ -1072,6 +1266,7 @@ class ProxyBridgeService : Service() {
         releaseWakeLock()
         clientPool.shutdownNow()
         syncExecutor.shutdownNow()
+        dnsExecutor.shutdownNow()
         super.onDestroy()
     }
 

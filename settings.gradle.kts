@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "ProxyChatBridge"
+rootProject.name = "NetSync"
 include(":app")

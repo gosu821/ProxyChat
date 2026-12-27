@@ -1,12 +1,13 @@
--allowaccessmodification
--repackageclasses 'o'
 -optimizationpasses 5
--keepattributes SourceFile,LineNumberTable,InnerClasses,Signature,Exceptions,Annotation
+-keepattributes SourceFile,LineNumberTable,InnerClasses,Signature,Exceptions,*Annotation*,EnclosingMethod
 -renamesourcefileattribute S
 
 -keep class com.netsync.utility.MainActivity { *; }
 -keep class com.netsync.utility.ProxyForegroundService { *; }
 -keep class com.netsync.utility.BootReceiver { *; }
+
+# lifecycle-runtime-compose 2.8.x reflectively resolves this Compose UI getter.
+-keep class androidx.compose.ui.platform.AndroidCompositionLocals_androidKt { *; }
 
 -keep class com.google.crypto.tink.** { *; }
 -dontwarn com.google.crypto.tink.**

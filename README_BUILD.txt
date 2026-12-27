@@ -65,5 +65,5 @@
   Trong vong ~4s App phai nhat lenh, cap nhat trang thai va cat phien cu khi doi pass.
 
 6. BUILD TU DONG (GITHUB ACTIONS)
-- Workflow .github/workflows/build-apk.yml build ca app-debug.apk va app-release.apk.
-- Release tren CI dung debug signing neu khong cau hinh secrets/keystore.
+- Workflow .github/workflows/build-apk.yml build app-debug.apk tren GitHub Actions.
+- Co the them buoc gradle assembleRelease (release fallback debug signing neu khong co keystore.properties).

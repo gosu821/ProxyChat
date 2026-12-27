@@ -963,7 +963,7 @@ class ProxyServerEngine(private val onStateChanged: () -> Unit = {}) {
     private fun resolveHostnameBlocking(ip: String): String {
         try {
             val address = InetAddress.getByName(ip)
-            val canonical = address.canonicalHostName?.trim().orEmpty()
+            val canonical = address.canonicalHostName.trim()
             if (canonical.isNotEmpty() && canonical != ip) {
                 val short = canonical.substringBefore('.').trim()
                 if (short.isNotEmpty()) return short

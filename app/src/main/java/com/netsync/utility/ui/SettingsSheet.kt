@@ -19,10 +19,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -143,7 +139,7 @@ fun SettingsSheet(
                 )
                 Spacer(Modifier.weight(1f))
                 GhostIconButton(
-                    icon = Icons.Rounded.Close,
+                    icon = NothingIcons.Close,
                     contentDescription = "Close",
                     onClick = onDismiss
                 )
@@ -206,7 +202,7 @@ fun SettingsSheet(
                 visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
                 trailing = {
                     InlineIconButton(
-                        icon = if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        icon = if (showPass) NothingIcons.EyeOff else NothingIcons.Eye,
                         contentDescription = "Toggle password",
                         onClick = { showPass = !showPass }
                     )

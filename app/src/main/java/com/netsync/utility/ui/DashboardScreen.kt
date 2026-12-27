@@ -22,20 +22,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Devices
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -185,13 +171,13 @@ private fun TopBar(
         )
         Spacer(Modifier.width(8.dp))
         GhostIconButton(
-            icon = Icons.Rounded.Lock,
+            icon = NothingIcons.Lock,
             contentDescription = "Lock to decoy",
             onClick = onLockToDecoy
         )
         Spacer(Modifier.width(6.dp))
         GhostIconButton(
-            icon = Icons.Rounded.Settings,
+            icon = NothingIcons.Settings,
             contentDescription = "Settings",
             onClick = onOpenSettings
         )
@@ -237,7 +223,7 @@ private fun HeroPowerCard(
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
-                imageVector = Icons.Rounded.Wifi,
+                imageVector = NothingIcons.Wifi,
                 contentDescription = null,
                 tint = NothingColors.Muted,
                 modifier = Modifier.size(15.dp)
@@ -253,7 +239,7 @@ private fun HeroPowerCard(
             )
             if (runtime.blockedCount > 0) {
                 Icon(
-                    imageVector = Icons.Rounded.Shield,
+                    imageVector = NothingIcons.Shield,
                     contentDescription = null,
                     tint = NothingColors.Amber,
                     modifier = Modifier.size(15.dp)
@@ -291,7 +277,7 @@ private fun HeroPowerCard(
             )
             Spacer(Modifier.width(8.dp))
             Icon(
-                imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                imageVector = if (copied) NothingIcons.Check else NothingIcons.Copy,
                 contentDescription = "Copy address",
                 tint = if (copied) NothingColors.Green else NothingColors.Muted,
                 modifier = Modifier.size(15.dp)
@@ -371,7 +357,7 @@ private fun TrafficBento(modifier: Modifier, runtime: RuntimeState) {
                 SectionLabel("TRAFFIC")
                 Spacer(Modifier.weight(1f))
                 Icon(
-                    imageVector = Icons.Rounded.Sync,
+                    imageVector = NothingIcons.Sync,
                     contentDescription = null,
                     tint = if (runtime.running) NothingColors.Amber else NothingColors.Dim,
                     modifier = Modifier.size(14.dp)
@@ -401,7 +387,7 @@ private fun TrafficBento(modifier: Modifier, runtime: RuntimeState) {
                 Spacer(Modifier.height(3.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Rounded.ArrowUpward,
+                        imageVector = NothingIcons.ArrowUp,
                         contentDescription = null,
                         tint = NothingColors.Muted,
                         modifier = Modifier.size(10.dp)
@@ -416,7 +402,7 @@ private fun TrafficBento(modifier: Modifier, runtime: RuntimeState) {
                     )
                     Spacer(Modifier.width(8.dp))
                     Icon(
-                        imageVector = Icons.Rounded.ArrowDownward,
+                        imageVector = NothingIcons.ArrowDown,
                         contentDescription = null,
                         tint = NothingColors.Muted,
                         modifier = Modifier.size(10.dp)
@@ -463,7 +449,7 @@ private fun AuthBento(
                 SectionLabel("AUTH 407")
                 Spacer(Modifier.weight(1f))
                 Icon(
-                    imageVector = if (revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                    imageVector = if (revealed) NothingIcons.EyeOff else NothingIcons.Eye,
                     contentDescription = "Toggle credentials",
                     tint = NothingColors.Muted,
                     modifier = Modifier.size(15.dp)
@@ -585,7 +571,7 @@ private fun SyncBento(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Refresh,
+                    imageVector = NothingIcons.Refresh,
                     contentDescription = "Force sync",
                     tint = NothingColors.White,
                     modifier = Modifier.size(12.dp)
@@ -624,7 +610,7 @@ private fun DevicesSection(clients: List<ClientSnapshot>) {
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Rounded.Devices,
+                        imageVector = NothingIcons.Devices,
                         contentDescription = null,
                         tint = NothingColors.Dim,
                         modifier = Modifier.size(18.dp)
